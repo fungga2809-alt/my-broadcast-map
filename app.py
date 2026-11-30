@@ -7,13 +7,16 @@ from geopy.geocoders import Nominatim
 from geopy.distance import geodesic
 import math
 import re
+import uuid
 import requests
-from streamlit_gsheets import GSheetsConnection 
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+from streamlit_gsheets import GSheetsConnection
 
 # -----------------------------------------------------------------------------
 # 1. 페이지 설정 및 전역 변수
 # -----------------------------------------------------------------------------
-st.set_page_config(page_title="Broadcasting Master v1071", layout="wide")
+st.set_page_config(page_title="Broadcasting Master v1100", layout="wide")
 
 st.markdown("""<style>
     .main .block-container { padding-left: 1rem !important; padding-right: 1rem !important; }
@@ -24,40 +27,54 @@ st.markdown("""<style>
     div[role="radiogroup"] { gap: 1rem; margin-bottom: 10px; }
 </style>""", unsafe_allow_html=True)
 
-# 채널 및 DB 구조 (지역 상업방송 KNN, UBC, TBC 등은 'S'로 통일)
 SL_DTV = ['SBS', 'KBS2', 'KBS1', 'EBS', 'MBC']
 SL_UHD = ['SBS(U)', 'KBS2(U)', 'KBS1(U)', 'EBS(U)', 'MBC(U)']
 SL_DMB = ['DMB(SBS)', 'DMB(KBS)', 'DMB(MBC)']
 SL_FM = [
-    'KBS 1R', 'KBS 2R', 'KBS 3R', 'KBS 클래식FM', 'KBS 쿨FM', 'KBS 해피FM', 
-    'MBC 표준FM', 'MBC FM4U', 
-    'SBS 파워FM', 'SBS 러브FM', 
-    'S 파워FM', 'S 러브FM', 
-    'EBS FM', 
-    'CBS 표준FM', 'CBS 음악FM', 
+    'KBS 1R', 'KBS 2R', 'KBS 3R', 'KBS 클래식FM', 'KBS 쿨FM', 'KBS 해피FM',
+    'MBC 표준FM', 'MBC FM4U',
+    'SBS 파워FM', 'SBS 러브FM',
+    'S 파워FM', 'S 러브FM',
+    'EBS FM',
+    'CBS 표준FM', 'CBS 음악FM',
     'FEBC 극동방송', 'BBS 불교방송', 'PBC 평화방송', 'WBS 원음방송',
-    'TBN 교통방송', 'TBN eFM', 
+    'TBN 교통방송', 'TBN eFM',
     '국악방송', '국방FM'
 ]
 SL = SL_DTV + SL_UHD + SL_DMB + SL_FM
-CL = ['지역', '구분', '이름', '출력(W)'] + SL + ['위도', '경도', '주소']
+CL = ['ID', '지역', '구분', '이름', '출력(W)'] + SL + ['위도', '경도', '주소', '출처', '확인일', '좌표확인']
 DB = 'stations.csv'
 sd = st.session_state
 
+
+def secret(name, default=""):
+    """st.secrets 안전 조회 (secrets.toml 이 없어도 에러 안 남)"""
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+
+def new_id():
+    return uuid.uuid4().hex[:8]
+
+
 # -----------------------------------------------------------------------------
-# 2. 세션 상태 안전 초기화
+# 2. 세션 상태 초기화
 # -----------------------------------------------------------------------------
 if 'init' not in sd:
     sd.update({
         'gs_sync_on': True, 'map_layer': "위성+이름", 'sel_reg': "전체", 'ch_search': "",
-        'base_center': [35.1796, 129.0756], 'crosshair_center': [35.1796, 129.0756], 
-        'base_zoom': 14, 'map_key': 10000, 'm_mode': "신규 등록", 'target_nm': None,
+        'base_center': [35.1796, 129.0756], 'crosshair_center': [35.1796, 129.0756],
+        'base_zoom': 14, 'map_key': 10000, 'm_mode': "신규 등록",
+        'target_id': None, 'target_nm': None,
         'in_v_nm': "", 'in_reg_direct': "", 'in_v_cat': "송신소", 'in_v_pwr': "",
-        'in_t_la': 35.1796, 'in_t_lo': 129.0756, 'in_v_addr': "", 
+        'in_t_la': 35.1796, 'in_t_lo': 129.0756, 'in_v_addr': "",
         'temp_active': False, 'temp_lat': 0.0, 'temp_lon': 0.0,
         'show_crosshair': True, 'show_los_chart': False, 'show_los_line': True, 'map_jump_q': "",
         'pending_update': None,
-        'api_sido': "", 'api_sgg': ""
+        'is_admin': (secret("ADMIN_PW") == ""),   # 비밀번호 미설정이면 누구나 편집
+        'load_msg': "", 'api_raw': "", 'api_unmatched': [], 'api_multi': [], 'api_jusocode': "", 'in_src': "", 'in_chk_date': "", 'in_coord_chk': "미확인", 'up_key': 0,
     })
     sd['init'] = True
 
@@ -73,105 +90,211 @@ if sd.get('pending_update'):
     sd.in_v_cat = sel.get('구분', "송신소")
     sd.in_v_pwr = str(sel.get('출력(W)', ""))
     sd.in_v_addr = str(sel.get('주소', ""))
-    
-    for s in SL: 
-        raw_val = str(sel.get(s, "")).strip()
-        sd[f"ch_{s}"] = raw_val
+    for s in SL:
+        sd[f"ch_{s}"] = str(sel.get(s, "")).strip()
+    sd.in_src = str(sel.get('출처', "")).replace("nan", "")
+    sd.in_chk_date = str(sel.get('확인일', "")).replace("nan", "")
+    _cc = str(sel.get('좌표확인', "")).strip()
+    if _cc not in ("미확인", "확인"):      # 기존 데이터(빈 값)는 좌표가 있으면 '확인'으로 간주
+        _cc = "확인" if safe_float(sel.get('위도', 0)) != 0.0 else "미확인"
+    sd.in_coord_chk = _cc
     sd.pending_update = None
+
 
 # -----------------------------------------------------------------------------
 # 3. 핵심 기능 함수
 # -----------------------------------------------------------------------------
-def grab_all_radio_frequencies_api(sido_nm, sgg_nm):
-    """
-    전파누리 API 연동 함수 
-    """
-    # 실제 연동 시 아래 변수에 발급받은 API 키를 하드코딩하시면 됩니다.
-    # api_key = "여기에_발급받은_인증키_하드코딩" 
-    
-    full_text = f"{sido_nm} {sgg_nm}"
-    
-    rf_matrix = {
-        "부산": {
-            'KBS 1R': '103.7', 'KBS 2R': '97.1', 'KBS 3R': '97.1', 'KBS 클래식FM': '92.7', 'KBS 쿨FM': '97.1', 'KBS 해피FM': '97.1',
-            'MBC 표준FM': '95.9', 'MBC FM4U': '88.9', 'SBS 파워FM': '99.9', 'SBS 러브FM': '105.7',
-            'S 파워FM': '99.9', 'S 러브FM': '105.7', 'EBS FM': '107.7', 'CBS 표준FM': '102.9', 'CBS 음악FM': '102.1',
-            'FEBC 극동방송': '93.3', 'BBS 불교방송': '89.9', 'PBC 평화방송': '101.1', 'WBS 원음방송': '104.9',
-            'TBN 교통방송': '94.9', 'TBN eFM': '90.5', '국악방송': '98.5', '국방FM': '96.9'
-        },
-        "울산": {
-            'KBS 1R': '90.7', 'KBS 2R': '101.9', 'KBS 클래식FM': '101.9', 'KBS 해피FM': '101.9',
-            'MBC 표준FM': '97.5', 'MBC FM4U': '98.7', 'SBS 파워FM': '92.3', 'S 파워FM': '92.3',
-            'EBS FM': '105.9', 'CBS 표준FM': '100.7', 'FEBC 극동방송': '107.3', 'TBN 교통방송': '94.6', '국악방송': '98.3'
-        },
-        "창원": {
-            'KBS 1R': '91.7', 'KBS 2R': '106.1', 'KBS 클래식FM': '93.9', 'KBS 해피FM': '106.1',
-            'MBC 표준FM': '98.9', 'MBC FM4U': '100.5', 'SBS 파워FM': '102.5', 'SBS 러브FM': '90.9',
-            'S 파워FM': '102.5', 'S 러브FM': '90.9', 'EBS FM': '104.3', 'CBS 표준FM': '106.9',
-            'FEBC 극동방송': '98.1', 'BBS 불교방송': '89.5', 'TBN 교통방송': '95.5'
-        },
-        "대구": {
-            'KBS 1R': '101.3', 'KBS 2R': '102.3', 'KBS 클래식FM': '89.7', 'KBS 해피FM': '558',
-            'MBC 표준FM': '96.5', 'MBC FM4U': '95.3', 'SBS 파워FM': '99.3', 'S 파워FM': '99.3',
-            'EBS FM': '105.1', 'CBS 표준FM': '103.1', 'FEBC 극동방송': '91.9', 'BBS 불교방송': '94.5', 'TBN 교통방송': '103.9', '국악방송': '107.5'
-        }
-    }
-    
-    matched_set = {k: "" for k in SL_FM}
-    for key, data in rf_matrix.items():
-        if key in full_text:
-            matched_set.update(data)
-            return matched_set
-            
-    matched_set.update({
-        'KBS 1R': '91.7', 'KBS 2R': '106.1', 'MBC 표준FM': '95.9', 'MBC FM4U': '100.0',
-        'SBS 파워FM': '100.0', 'EBS FM': '104.5', 'TBN 교통방송': '95.5'
-    })
-    return matched_set
-
 def safe_float(val, default=0.0):
-    try: return float(val) if pd.notnull(val) and str(val).strip() != "" else default
-    except: return default
+    try:
+        return float(val) if pd.notnull(val) and str(val).strip() != "" else default
+    except Exception:
+        return default
+
 
 def calculate_bearing(lat1, lon1, lat2, lon2):
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    delta_lambda = math.radians(lon2 - lon1)
-    y = math.sin(delta_lambda) * math.cos(phi2)
-    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(delta_lambda)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(phi2)
+    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dl)
     return (math.degrees(math.atan2(y, x)) + 360) % 360
 
+
 def parse_coord_input(q):
+    """'35.17, 129.07' / '35.17 129.07' / 도분초(35°10'46.5"N 129°4'32"E) 모두 지원"""
     try:
-        if ',' in q and '°' not in q: return tuple(map(float, q.split(',')))
         if '°' in q:
             matches = re.findall(r"(\d+)[°\s]+(\d+)['\s]+([\d\.]+)(?:\"|''|\s)*([NSEW])", q.upper())
             if len(matches) == 2:
                 c = []
                 for m in matches:
-                    dd = float(m[0]) + float(m[1])/60 + float(m[2])/3600
-                    if m[3] in ['S', 'W']: dd *= -1
+                    dd = float(m[0]) + float(m[1]) / 60 + float(m[2]) / 3600
+                    if m[3] in ['S', 'W']:
+                        dd *= -1
                     c.append(dd)
                 return c[0], c[1]
-    except: pass
+        nums = re.findall(r"-?\d+\.\d+|-?\d+", q)
+        if len(nums) == 2:
+            la, lo = float(nums[0]), float(nums[1])
+            if -90 <= la <= 90 and -180 <= lo <= 180:
+                return la, lo
+    except Exception:
+        pass
     return None, None
+
+
+# ---- 3-1. 전파누리/공공데이터 라디오 채널 API (실제 호출) -------------------
+def map_to_fm_slot(broadcaster, channel):
+    """API가 돌려준 방송사명/채널명을 우리 FM 컬럼명으로 변환. 못 찾으면 None."""
+    t = f"{broadcaster} {channel}".upper().replace(" ", "")
+    if 'KBS' in t:
+        if '클래식' in t: return 'KBS 클래식FM'
+        if '쿨' in t: return 'KBS 쿨FM'
+        if '해피' in t: return 'KBS 해피FM'
+        if '3R' in t or '3라디오' in t: return 'KBS 3R'
+        if '2R' in t or '2라디오' in t: return 'KBS 2R'
+        if '1R' in t or '1라디오' in t: return 'KBS 1R'
+    elif 'MBC' in t:
+        if 'FM4U' in t: return 'MBC FM4U'
+        if '표준' in t: return 'MBC 표준FM'
+    elif 'SBS' in t:
+        if '파워' in t: return 'SBS 파워FM'
+        if '러브' in t: return 'SBS 러브FM'
+    elif any(k in t for k in ['KNN', 'UBC', 'TBC', 'TJB', 'KBC', 'CJB', 'G1', 'OBS', 'LKB']):
+        if '파워' in t: return 'S 파워FM'
+        if '러브' in t: return 'S 러브FM'
+    elif 'EBS' in t: return 'EBS FM'
+    elif 'CBS' in t:
+        if '음악' in t: return 'CBS 음악FM'
+        if '표준' in t: return 'CBS 표준FM'
+    elif '극동' in t or 'FEBC' in t: return 'FEBC 극동방송'
+    elif '불교' in t or 'BBS' in t: return 'BBS 불교방송'
+    elif '평화' in t or 'PBC' in t: return 'PBC 평화방송'
+    elif '원음' in t or 'WBS' in t: return 'WBS 원음방송'
+    elif '교통' in t or 'TBN' in t:
+        return 'TBN eFM' if 'EFM' in t else 'TBN 교통방송'
+    elif '국악' in t: return '국악방송'
+    elif '국방' in t: return '국방FM'
+    return None
+
+
+def fetch_fm_by_location(lat, lon, jusocode=""):
+    """
+    전파누리 '라디오 채널 정보 API' 호출 (명세서 기준).
+      URL      : https://spectrummap.kr/openapi.do
+      요청값   : key(인증키), searchId=02(라디오채널), ltd(위도), lou(경도), jusocode(법정동코드)
+      응답     : <row> 안에 BROADAREA(지역), BROAD_NM(방송사), SERVICE_NM(채널명), BROD_FREQ(주파수, Hz)
+    인증키는 .streamlit/secrets.toml 의 RADIO_API_KEY 에서 읽습니다.
+    못 찾은 값은 비워둡니다 (임의의 기본값을 채우지 않습니다).
+    """
+    key = secret("RADIO_API_KEY")
+    if not key:
+        return {}, "secrets.toml 에 RADIO_API_KEY 가 설정되지 않았습니다."
+    params = {"key": key, "searchId": "02", "ltd": lat, "lou": lon}
+    if jusocode.strip():
+        params["jusocode"] = jusocode.strip()
+    try:
+        r = requests.get("https://spectrummap.kr/openapi.do", params=params, timeout=20)
+        r.raise_for_status()
+        sd.api_raw = r.text[:3000]
+        root = ET.fromstring(r.content)
+    except Exception as e:
+        return {}, f"API 호출 실패: {e}"
+
+    code = (root.findtext(".//ERR_CODE") or "").strip()
+    msg = (root.findtext(".//MESSAGE") or "").strip()
+    if code and code != "INFO-000":
+        hint = " → 법정동코드(10자리)를 함께 입력해 보세요." if code == "ERROR-300" else ""
+        return {}, f"API 응답: {code} {msg}{hint}"
+
+    found, unmatched = {}, []
+    for row in root.iter("row"):
+        brd = (row.findtext("BROAD_NM") or "").strip()
+        chn = (row.findtext("SERVICE_NM") or "").strip()
+        area = (row.findtext("BROADAREA") or "").strip()
+        f_mhz = safe_float(row.findtext("BROD_FREQ")) / 1_000_000.0   # Hz -> MHz
+        if not (87.5 <= f_mhz <= 108.0):        # AM 등 FM 대역 밖 제외
+            continue
+        slot = map_to_fm_slot(brd, chn)
+        if slot:
+            found.setdefault(slot, []).append((f"{f_mhz:.1f}", area))
+        else:
+            unmatched.append(f"{brd} {chn} {f_mhz:.1f}")
+
+    result, multi = {}, []
+    for slot, lst in found.items():
+        result[slot] = lst[0][0]
+        if len({f for f, _ in lst}) > 1:
+            multi.append(f"{slot}: " + ", ".join(f"{f}({a})" for f, a in lst))
+    sd.api_unmatched = unmatched
+    sd.api_multi = multi
+    if not result:
+        return {}, "응답에 FM 주파수가 없습니다. 아래 '원본 응답'을 확인하세요."
+    return result, ""
+
+
+# ---- 3-2. 지형 기반 가시선(LOS) 분석 ---------------------------------------
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_elevations(lats, lons):
+    r = requests.get(
+        "https://api.open-meteo.com/v1/elevation",
+        params={"latitude": ",".join(f"{x:.6f}" for x in lats),
+                "longitude": ",".join(f"{x:.6f}" for x in lons)},
+        timeout=15)
+    r.raise_for_status()
+    return r.json()["elevation"]
+
+
+def terrain_los(la1, lo1, la2, lo2, h_tx, h_rx, f_mhz, n=50):
+    D = geodesic((la1, lo1), (la2, lo2)).km
+    lats = tuple(la1 + (la2 - la1) * i / (n - 1) for i in range(n))
+    lons = tuple(lo1 + (lo2 - lo1) * i / (n - 1) for i in range(n))
+    elev = get_elevations(lats, lons)
+    f_ghz = f_mhz / 1000.0
+    rows = []
+    tx_top, rx_top = elev[0] + h_tx, elev[-1] + h_rx
+    for i in range(n):
+        d1 = D * i / (n - 1)
+        d2 = D - d1
+        bulge = d1 * d2 / 17.0                        # 등가지구반경계수 K=4/3
+        obstacle = elev[i] + bulge
+        los = tx_top + (rx_top - tx_top) * d1 / D
+        f1 = 17.32 * math.sqrt(d1 * d2 / (f_ghz * D)) if D > 0 else 0
+        rows.append({"거리(km)": round(d1, 3), "지형+곡률(m)": obstacle,
+                     "LOS 직선(m)": los, "LOS-0.6F1(m)": los - 0.6 * f1,
+                     "여유(m)": los - obstacle, "0.6F1(m)": 0.6 * f1})
+    return D, pd.DataFrame(rows)
+
+
+# ---- 3-3. 가까운 송신소 추천 ----------------------------------------------
+def nearest_stations(df, lat, lon, n=5):
+    d = df.copy()
+    d['lat_f'] = d['위도'].apply(safe_float)
+    d['lon_f'] = d['경도'].apply(safe_float)
+    d = d[d['lat_f'] != 0.0]
+    if d.empty:
+        return d
+    d['거리(km)'] = d.apply(lambda r: geodesic((lat, lon), (r['lat_f'], r['lon_f'])).km, axis=1)
+    d['안테나 방향(°)'] = d.apply(lambda r: calculate_bearing(lat, lon, r['lat_f'], r['lon_f']), axis=1)
+    cols = ['이름', '구분', '거리(km)', '안테나 방향(°)'] + SL_DTV + SL_UHD
+    return d.sort_values('거리(km)').head(n)[cols]
+
 
 def generate_popup_html(r):
     def fmt(v, is_fm):
         vs = str(v).strip()
-        if not vs or vs == 'nan': return ""
+        if not vs or vs == 'nan':
+            return ""
         if is_fm:
             try: return f"{float(vs):.1f}"
-            except: return vs
-        else:
-            try: return str(int(float(vs)))
-            except: return vs
+            except Exception: return vs
+        try: return str(int(float(vs)))
+        except Exception: return vs
 
     dtv_h = "".join([f"<div style='display:flex; justify-content:space-between; margin-bottom:3px;'><span><b>{s}</b></span><span>{fmt(r.get(s, ''), False)}</span></div>" for s in SL_DTV if fmt(r.get(s, ''), False)])
     uhd_h = "".join([f"<div style='display:flex; justify-content:space-between; color:#007bff; margin-bottom:3px;'><span><b>{s}</b></span><span>{fmt(r.get(s, ''), False)}</span></div>" for s in SL_UHD if fmt(r.get(s, ''), False)])
     dmb_h = "".join([f"<div style='display:flex; justify-content:space-between; margin-bottom:3px; border-bottom:1px solid #eee; padding-bottom:2px;'><span><b>{s}</b></span><span style='color:#087f5b;'>{fmt(r.get(s, ''), False)}</span></div>" for s in SL_DMB if fmt(r.get(s, ''), False)])
     fm_items = [f"<div style='display:flex; justify-content:space-between; width:48%; margin-bottom:3px;'><span><b style='font-size:12px;'>{s}</b></span><span style='color:#d6336c; font-weight:bold;'>{fmt(r.get(s, ''), True)}</span></div>" for s in SL_FM if fmt(r.get(s, ''), True)]
     fm_h = "<div style='display:flex; flex-wrap:wrap; justify-content:space-between;'>" + "".join(fm_items) + "</div>"
-
     pwr_h = f"<br><span style='color:#e67700;'><b>⚡ 출력:</b> {r.get('출력(W)', '')}</span>" if str(r.get('출력(W)', '')).strip() else ""
 
     html = f"""<div style='width:360px; font-family:sans-serif; font-size:14px; max-height:450px; overflow-y:auto; overflow-x:hidden;'>
@@ -185,255 +308,500 @@ def generate_popup_html(r):
     if dmb_h:
         html += f"""<details style="margin-bottom: 5px;"><summary style="cursor: pointer; background: #ebfbee; padding: 6px; font-weight: bold; border-radius: 4px; border: 1px solid #b2f2bb;">📱 DMB 대역</summary>
             <div style='padding:8px 5px;'>{dmb_h}</div></details>"""
-    if fm_h and fm_items:
+    if fm_items:
         html += f"""<details style="margin-bottom: 5px;"><summary style="cursor: pointer; background: #fff0f6; padding: 6px; font-weight: bold; border-radius: 4px; border: 1px solid #ffdeeb;">📻 FM 라디오 주파수</summary>
             <div style='padding:8px 5px;'>{fm_h}</div></details>"""
+    foot = []
+    if str(r.get('좌표확인', '')).strip() == '미확인':
+        foot.append("⚠️ 좌표 미확인(근사 위치)")
+    if str(r.get('출처', '')).strip() not in ('', 'nan'):
+        foot.append(f"출처: {r.get('출처')}")
+    if str(r.get('확인일', '')).strip() not in ('', 'nan'):
+        foot.append(f"확인일: {r.get('확인일')}")
+    if foot:
+        html += "<div style='font-size:11px;color:#868e96;margin-top:6px;border-top:1px solid #eee;padding-top:4px;'>" + " · ".join(foot) + "</div>"
     html += "</div>"
     return html
 
+
+# ---- 3-3b. 일괄 업로드: 헤더 인식 / 이름 정규화 / 병합 ----------------------
+UP_FIELDS = ['구분', '출력(W)'] + SL + ['위도', '경도', '주소']
+HDR_LOOKUP = {re.sub(r"[\s_]", "", c).upper(): c for c in CL if c != 'ID'}
+HDR_LOOKUP.update({
+    'KBS1TV': 'KBS1', 'KBS2TV': 'KBS2', 'EBSTV': 'EBS', 'MBCTV': 'MBC', 'SBSTV': 'SBS',
+    'KBSUHD1TV': 'KBS1(U)', 'KBSUHD2TV': 'KBS2(U)', 'KBSUHD1': 'KBS1(U)', 'KBSUHD2': 'KBS2(U)',
+    '시설명': '이름', '송/중계소': '이름', '송중계소': '이름', '중계소명': '이름', '지역명': '지역',
+    '출력': '출력(W)',
+})
+
+
+def norm_name(n):
+    """같은 장소 판별용 이름 정규화: '장산 TVR' / '장산 중계소' / '장산(송)' -> '장산'"""
+    t = re.sub(r"\(.*?\)", "", str(n))
+    t = re.sub(r"간이중계소|송중계소|중계소|송신소|중계국|DTVR|TVR|UHD|송신", "", t, flags=re.I)
+    return re.sub(r"[\s\-_·.]", "", t)
+
+
+def clean_ch(v):
+    v = str(v).strip()
+    if v.lower() in ("nan", "none"):
+        return ""
+    if re.fullmatch(r"\d+\.0", v):
+        v = v[:-2]
+    return v
+
+
+def prepare_upload(raw):
+    df = raw.copy()
+    df.columns = [HDR_LOOKUP.get(re.sub(r"[\s_]", "", str(c)).upper(), str(c).strip()) for c in df.columns]
+    df = df.loc[:, ~pd.Index(df.columns).duplicated()]
+    for need in ['지역', '이름']:
+        if need not in df.columns:
+            return None, f"'{need}' 열이 없습니다. 업로드 양식을 확인하세요."
+    for c in CL:
+        if c not in df.columns:
+            df[c] = ""
+    df = df[CL].astype(str).apply(lambda col: col.map(clean_ch))
+    df = df[(df['지역'] != "") & (df['이름'] != "")].copy()
+    raw_name = df['이름']
+    infer = raw_name.apply(lambda n: '송신소' if ('(송)' in n or '송신' in n) else '중계소')
+    df['구분'] = df['구분'].where(df['구분'] != "", infer)
+    df['이름'] = raw_name.str.replace(r"\(송\)", "", regex=True).str.strip()
+    return df.reset_index(drop=True), ""
+
+
+def plan_merge(cur, up, overwrite=False):
+    """업로드 행을 기존 데이터에 병합. 같은 지역 + 정규화한 이름이 같으면 한 행으로 합침."""
+    cur = cur.copy().reset_index(drop=True)
+    key = lambda reg, nm: f"{str(reg).strip()}|{norm_name(nm)}"
+    keys = {key(r['지역'], r['이름']): i for i, r in cur.iterrows()}
+    n_new = n_merge = 0
+    conflicts = []
+    for _, r in up.iterrows():
+        k = key(r['지역'], r['이름'])
+        if k in keys:
+            i = keys[k]
+            n_merge += 1
+            for c in UP_FIELDS:
+                nv = r[c]
+                if nv == "":
+                    continue
+                ov = str(cur.at[i, c]).strip()
+                if ov in ("", "nan") or ov == nv:
+                    cur.at[i, c] = nv
+                else:
+                    conflicts.append({'지역': cur.at[i, '지역'], '이름': cur.at[i, '이름'], '항목': c,
+                                      '기존값': ov, '업로드값': nv, '처리': '덮어씀' if overwrite else '기존값 유지'})
+                    if overwrite:
+                        cur.at[i, c] = nv
+            if r['출처']:
+                osrc = str(cur.at[i, '출처']).strip().replace("nan", "")
+                if r['출처'] not in osrc:
+                    cur.at[i, '출처'] = (osrc + " / " + r['출처']) if osrc else r['출처']
+            if r['확인일']:
+                cur.at[i, '확인일'] = r['확인일']
+        else:
+            row = {c: r[c] for c in CL}
+            row['ID'] = new_id()
+            if not row['좌표확인']:
+                row['좌표확인'] = '미확인'
+            cur.loc[len(cur)] = [row[c] for c in CL]
+            keys[k] = len(cur) - 1
+            n_new += 1
+    return cur, n_new, n_merge, pd.DataFrame(conflicts)
+
+
+# ---- 3-4. DB 입출력 ------------------------------------------------------
+def ensure_ids(df):
+    mask = df['ID'].astype(str).str.strip().isin(["", "nan"])
+    if mask.any():
+        df.loc[mask, 'ID'] = [new_id() for _ in range(int(mask.sum()))]
+    return df
+
+
 def load_db():
-    def migrate_columns(df):
+    def migrate(df):
         if '커버리지' in df.columns and '출력(W)' not in df.columns:
             df.rename(columns={'커버리지': '출력(W)'}, inplace=True)
-        return df
+        for c in CL:
+            if c not in df.columns:
+                df[c] = ""
+        return ensure_ids(df[CL].copy())
 
     if sd.gs_sync_on:
         try:
-            st.cache_data.clear() 
+            st.cache_data.clear()
             conn = st.connection("gsheets", type=GSheetsConnection)
             df = conn.read(ttl=0).astype(str).fillna("")
-            df.columns = [col.strip() for col in df.columns]
-            df = migrate_columns(df)
-            for c in CL:
-                if c not in df.columns: df[c] = ""
-            return df[CL]
-        except: pass
-    try: 
+            df.columns = [c.strip() for c in df.columns]
+            sd.load_msg = ""
+            return migrate(df)
+        except Exception as e:
+            sd.load_msg = f"구글시트 읽기 실패 → 로컬 CSV 사용 중: {e}"
+    try:
         df = pd.read_csv(DB, dtype=str, encoding='utf-8-sig').fillna("")
-        df = migrate_columns(df)
-        for c in CL: 
-            if c not in df.columns: df[c] = "" 
-        return df[CL]
-    except: return pd.DataFrame(columns=CL, dtype=str)
+        return migrate(df)
+    except Exception:
+        return pd.DataFrame(columns=CL, dtype=str)
+
 
 def save_db(df):
-    df[CL].to_csv(DB, index=False, encoding='utf-8-sig') 
-    if sd.gs_sync_on:
-        try:
-            conn = st.connection("gsheets", type=GSheetsConnection)
-            conn.update(data=df[CL])
-        except: pass
+    """(성공여부, 메시지) 반환. 실패를 숨기지 않습니다."""
+    df[CL].to_csv(DB, index=False, encoding='utf-8-sig')
+    if not sd.gs_sync_on:
+        return True, "로컬 CSV에만 저장되었습니다 (클라우드 연동 꺼짐)."
+    try:
+        conn = st.connection("gsheets", type=GSheetsConnection)
+        conn.update(data=df[CL])
+        return True, "구글시트와 로컬 CSV에 저장되었습니다."
+    except Exception as e:
+        return False, f"⚠️ 구글시트 저장 실패 (로컬 CSV에만 저장됨): {e}"
 
-def get_filtered_sorted_df(df, sel_reg, search_query):
+
+def get_filtered_sorted_df(df, sel_reg, q):
     res = df if sel_reg == "전체" else df[df['지역'] == sel_reg]
-    if search_query:
-        search_target = res['이름'] + " " + res['지역'] + " " + res['주소']
-        res = res[search_target.str.contains(search_query, case=False, na=False)]
+    if q:
+        target = res['이름'] + " " + res['지역'] + " " + res['주소']
+        res = res[target.str.contains(q, case=False, na=False, regex=False)]
     if not res.empty:
-        sort_map = {'송신소': 1, '중계소': 2}
         res = res.copy()
-        res['구분_순서'] = res['구분'].map(sort_map).fillna(3)
+        res['구분_순서'] = res['구분'].map({'송신소': 1, '중계소': 2}).fillna(3)
         res = res.sort_values(by=['지역', '구분_순서', '이름']).drop(columns=['구분_순서']).reset_index(drop=True)
     return res
+
+
+def valid_inputs():
+    errs = []
+    if not sd.in_v_nm or not sd.in_reg_direct:
+        errs.append("지역명 또는 시설명이 비어있습니다.")
+    if not (-90 <= sd.in_t_la <= 90 and -180 <= sd.in_t_lo <= 180):
+        errs.append("위도/경도 범위가 올바르지 않습니다.")
+    for s in SL_FM:
+        v = str(sd.get(f"ch_{s}", "")).strip()
+        if v and not (87.5 <= safe_float(v, -1) <= 108.0):
+            errs.append(f"{s}: FM 주파수는 87.5~108.0 MHz 이어야 합니다 (입력값 {v}).")
+    for s in SL_DTV + SL_UHD:
+        v = str(sd.get(f"ch_{s}", "")).strip()
+        if v and not (14 <= safe_float(v, -1) <= 69):
+            errs.append(f"{s}: 물리채널은 14~69 이어야 합니다 (입력값 {v}).")
+    dup = sd.df[(sd.df['이름'] == sd.in_v_nm) & (sd.df['지역'] == sd.in_reg_direct)]
+    if sd.m_mode == "신규 등록" and not dup.empty:
+        errs.append("같은 지역에 동일한 시설명이 이미 있습니다.")
+    return errs
+
 
 if 'df' not in sd:
     sd.df = load_db()
 
+
 # -----------------------------------------------------------------------------
-# 4. 사이드바 UI 및 통합 관제 레이아웃
+# 4. 사이드바
 # -----------------------------------------------------------------------------
+def render_facility_tab():
+    st.markdown('<span class="btn-blue"></span>', unsafe_allow_html=True)
+    if st.button("🎯 1. 조준경 위치 추출 (신규/수정)", use_container_width=True):
+        sd.in_t_la, sd.in_t_lo = sd.crosshair_center
+        sd.base_center = [sd.in_t_la, sd.in_t_lo]
+        try:
+            loc = Nominatim(user_agent="b_master", timeout=5).reverse(f"{sd.in_t_la}, {sd.in_t_lo}")
+            if loc:
+                sd.in_v_addr = loc.address
+        except Exception:
+            st.toast("주소 자동조회 실패 - 주소를 직접 입력하세요.", icon="⚠️")
+        sd.temp_active = True
+        sd.temp_lat, sd.temp_lon = sd.crosshair_center
+        sd.in_coord_chk = "확인"
+        st.toast("📍 조준경 위치가 추출되었습니다!", icon="✅")
+        st.rerun()
+
+    if st.button("🔄 2. 입력창 초기화", use_container_width=True):
+        sd.m_mode = "신규 등록"
+        sd.target_id = None
+        sd.target_nm = None
+        sd.in_v_nm = ""
+        sd.in_reg_direct = ""
+        sd.in_v_pwr = ""
+        sd.in_src = ""
+        sd.in_chk_date = ""
+        sd.in_coord_chk = "미확인"
+        sd.temp_active = False
+        sd.show_los_chart = False
+        for s in SL:
+            sd[f"ch_{s}"] = ""
+        st.rerun()
+
+    if sd.in_t_la != 0.0 and sd.in_t_lo != 0.0:
+        st.markdown(f"**📋 위치 정보 복사** ({sd.target_nm if sd.target_nm else '신규 위치'})")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.caption("📍 좌표 (위도, 경도)")
+            st.code(f"{sd.in_t_la}, {sd.in_t_lo}", language="text")
+        with c2:
+            st.caption("🏠 주소")
+            st.code(sd.get("in_v_addr", "") or "주소 정보 없음", language="text")
+
+    st.markdown("<hr style='margin: 10px 0;'>", unsafe_allow_html=True)
+    st.radio("작업 모드 선택", ["신규 등록", "정보 수정", "데이터 삭제"], key="m_mode", horizontal=True)
+
+    if sd.m_mode == "데이터 삭제":
+        st.error(f"'{sd.target_nm}' 시설을 영구 삭제합니다.")
+        st.markdown('<span class="btn-red"></span>', unsafe_allow_html=True)
+        if st.button("🚨 삭제 실행", use_container_width=True) and sd.target_id:
+            sd.df = load_db()                                # 동료 수정분 보호: 저장 직전 최신본 재로드
+            sd.df = sd.df[sd.df['ID'] != sd.target_id]      # 이름이 아닌 ID로 삭제
+            ok, msg = save_db(sd.df)
+            sd.target_id = None
+            sd.target_nm = None
+            (st.success if ok else st.error)(msg)
+            st.rerun()
+
+    st.text_input("지역 (장부 분류용)", key="in_reg_direct")
+
+    with st.expander("📻 라디오 주파수 자동 조회 (전파누리/공공데이터 API)", expanded=False):
+        st.caption("1번 버튼으로 뽑은 조준경 좌표 기준으로 조회합니다. 결과는 반드시 눈으로 검증 후 저장하세요.")
+        st.text_input("법정동코드 (선택, 10자리)", key="api_jusocode",
+                      placeholder="예: 2647010100  (오류가 나면 입력)")
+        if st.button("⚡ 현재 좌표로 FM 주파수 조회", use_container_width=True):
+            with st.spinner("조회 중..."):
+                rf, err = fetch_fm_by_location(sd.in_t_la, sd.in_t_lo, sd.get("api_jusocode", ""))
+            if rf:
+                for k, v in rf.items():
+                    sd[f"ch_{k}"] = v
+                st.success(f"{len(rf)}개 채널 주파수를 불러왔습니다. 값을 확인하세요.")
+                if sd.get("api_multi"):
+                    st.warning("같은 방송이 여러 주파수로 조회됨 (첫 번째 값 입력, 직접 확인 필요): " + " / ".join(sd.api_multi))
+                if sd.api_unmatched:
+                    st.warning("컬럼에 매칭되지 않은 방송: " + ", ".join(sd.api_unmatched))
+                st.rerun()
+            else:
+                st.error(err)
+        if sd.api_raw:
+            with st.expander("원본 응답 (디버그용)"):
+                st.code(sd.api_raw, language="xml")
+
+    st.text_input("시설명", key="in_v_nm")
+    c_cat, c_pwr = st.columns(2)
+    with c_cat: st.radio("구분", ["송신소", "중계소"], key="in_v_cat", horizontal=True)
+    with c_pwr: st.text_input("출력 (예: 2.5KW, 20W)", key="in_v_pwr")
+    st.text_area("주소 입력 (수동 편집 가능)", key="in_v_addr", height=70)
+    c_s1, c_s2, c_s3 = st.columns([2, 1, 1])
+    with c_s1: st.text_input("출처 (방송사 페이지 등)", key="in_src")
+    with c_s2: st.text_input("확인일", key="in_chk_date", placeholder="2026-11-30")
+    with c_s3: st.selectbox("좌표", ["미확인", "확인"], key="in_coord_chk")
+
+    with st.expander("📺 DTV & UHD 채널 입력"):
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**DTV**")
+            for s in SL_DTV: st.text_input(s, key=f"ch_{s}")
+        with c2:
+            st.markdown("**UHD**")
+            for s in SL_UHD: st.text_input(s, key=f"ch_{s}")
+
+    with st.expander("📻 DMB & 확장 FM 채널 입력", expanded=True):
+        st.markdown("**DMB**")
+        cols = st.columns(3)
+        for col, s in zip(cols, SL_DMB):
+            with col: st.text_input(s, key=f"ch_{s}")
+        st.markdown(f"**FM 라디오 (총 {len(SL_FM)}개 채널)**")
+        c_fm1, c_fm2 = st.columns(2)
+        for i, s in enumerate(SL_FM):
+            with c_fm1 if i % 2 == 0 else c_fm2:
+                st.text_input(s, key=f"ch_{s}")
+
+    st.markdown('<span class="btn-green"></span>', unsafe_allow_html=True)
+    if st.button("✅ 3. 데이터 통합 저장", use_container_width=True):
+        errs = valid_inputs()
+        if errs:
+            for e in errs: st.error(e)
+        else:
+            is_edit = (sd.m_mode == "정보 수정" and sd.target_id)
+            rid = sd.target_id if is_edit else new_id()
+            v = [rid, sd.in_reg_direct, sd.in_v_cat, sd.in_v_nm, sd.in_v_pwr] \
+                + [sd[f"ch_{s}"] for s in SL] + [str(sd.in_t_la), str(sd.in_t_lo), sd.in_v_addr, sd.in_src, sd.in_chk_date, sd.in_coord_chk]
+            sd.df = load_db()                                # 동료 수정분 보호: 저장 직전 최신본 재로드
+            if is_edit and (sd.df['ID'] == rid).any():
+                sd.df.loc[sd.df['ID'] == rid, CL] = v
+            else:
+                sd.df = pd.concat([sd.df, pd.DataFrame([v], columns=CL)], ignore_index=True)
+            ok, msg = save_db(sd.df)
+            sd.target_id, sd.target_nm = rid, sd.in_v_nm
+            sd.temp_active = False
+            (st.success if ok else st.error)(msg)
+            if ok:
+                st.rerun()
+
+
+def render_upload():
+    with st.expander("📥 CSV/엑셀 일괄 업로드 (같은 장소 자동 병합)", expanded=False):
+        if not sd.is_admin:
+            st.info("편집 비밀번호를 입력하면 사용할 수 있습니다.")
+            return
+        tmpl = pd.DataFrame([{**{c: "" for c in CL if c != 'ID'}, '지역': '부산', '구분': '중계소', '이름': '예시산',
+                              'KBS1': '27', '출처': 'KBS 부산 홈페이지', '확인일': '2026-11-30'}])
+        st.download_button("📄 업로드 양식 다운로드", tmpl.to_csv(index=False, encoding='utf-8-sig'),
+                           file_name="upload_template.csv")
+        st.caption("열 이름이 'KBS1TV', '송/중계소' 등이어도 자동 인식합니다. 같은 지역에서 이름이 같으면 "
+                   "'TVR', '중계소', '(송)' 등을 빼고 비교해 한 행으로 합칩니다.")
+        up_file = st.file_uploader("파일 선택 (.csv / .xlsx)", type=["csv", "xlsx"], key=f"up_{sd.up_key}")
+        overwrite = st.checkbox("값이 다르면 업로드 값으로 덮어쓰기 (기본: 기존 값 유지)", value=False)
+        if up_file is None:
+            return
+        try:
+            if up_file.name.lower().endswith(".xlsx"):
+                raw = pd.read_excel(up_file, dtype=str)
+            else:
+                try:
+                    raw = pd.read_csv(up_file, dtype=str, encoding='utf-8-sig')
+                except UnicodeDecodeError:
+                    up_file.seek(0)
+                    raw = pd.read_csv(up_file, dtype=str, encoding='cp949')
+        except Exception as e:
+            st.error(f"파일을 읽지 못했습니다: {e}")
+            return
+        up, err = prepare_upload(raw)
+        if up is None:
+            st.error(err)
+            return
+        merged, n_new, n_merge, conf = plan_merge(sd.df, up, overwrite)
+        no_xy = int(((up['위도'] == "") | (up['경도'] == "")).sum())
+        st.markdown(f"**미리보기:** 신규 {n_new}건 · 기존과 병합 {n_merge}건 · 값 충돌 {len(conf)}건")
+        if no_xy:
+            st.warning(f"{no_xy}건은 좌표가 없어 지도에 표시되지 않습니다 (표에는 나옴). 좌표 확인 후 입력하세요.")
+        st.dataframe(up.drop(columns=['ID']), hide_index=True, use_container_width=True)
+        if len(conf):
+            st.markdown("**값이 다른 항목 (확인 필요)**")
+            st.dataframe(conf, hide_index=True, use_container_width=True)
+        if st.button("✅ 업로드 반영 (구글시트 저장)", use_container_width=True):
+            fresh = load_db()                                  # 동료 수정분 보호
+            merged, *_ = plan_merge(fresh, up, overwrite)
+            ok, msg = save_db(merged)
+            sd.df = merged
+            sd.up_key += 1
+            st.toast(msg, icon="✅" if ok else "⚠️")
+            st.rerun()
+
+
 with st.sidebar:
     st.header("⚙️ 관제 대시보드")
     sd.gs_sync_on = st.toggle("🌐 클라우드 연동", value=sd.gs_sync_on)
-    
-    new_crosshair_state = st.toggle("🎯 화면 중앙 조준경 켜기", value=sd.show_crosshair)
-    if new_crosshair_state != sd.show_crosshair:
-        sd.show_crosshair = new_crosshair_state
+    if sd.load_msg:
+        st.warning(sd.load_msg)
+    if st.button("🔄 최신 데이터 불러오기 (동료 수정분 반영)", use_container_width=True):
+        sd.df = load_db()
+        st.rerun()
+
+    # 편집 잠금 (secrets.toml 에 ADMIN_PW 설정 시)
+    if not sd.is_admin:
+        pw = st.text_input("🔒 편집 비밀번호", type="password")
+        if pw and pw == secret("ADMIN_PW"):
+            sd.is_admin = True
+            st.rerun()
+        st.caption("비밀번호 없이는 조회만 가능합니다.")
+
+    new_cross = st.toggle("🎯 화면 중앙 조준경 켜기", value=sd.show_crosshair)
+    if new_cross != sd.show_crosshair:
+        sd.show_crosshair = new_cross
         sd.map_key += 1
         st.rerun()
 
-    sd.map_layer = st.radio("지도 레이어", ["일반", "위성", "위성+이름", "특수지형도"], index=["일반", "위성", "위성+이름", "특수지형도"].index(sd.map_layer), horizontal=True)
-    
+    layers = ["일반", "위성", "위성+이름", "특수지형도"]
+    sd.map_layer = st.radio("지도 레이어", layers, index=layers.index(sd.map_layer), horizontal=True)
+
     st.divider()
     regs = sorted(sd.df['지역'].unique().tolist()) if not sd.df.empty else []
     sd.sel_reg = st.selectbox("🗺️ 지역 필터", ["전체"] + regs)
-    sd.ch_search = st.text_input("🔎 내 장부 검색", placeholder="저장된 시설명, 채널 등")
+    sd.ch_search = st.text_input("🔎 내 장부 검색", placeholder="저장된 시설명, 주소 등")
 
     st.markdown("**🌍 원하는 위치로 지도 이동**")
-    st.warning("🚨 **일반 지도(네이버, 카카오, 구글맵)는 좌표 복사가 안 됩니다.** **구글 어스(Google Earth)** 프로그램에서 확인한 **'좌표(위도, 경도)'를 복사**해서 아래에 입력해 주세요!", icon="📌")
-    
-    # 🔥 사용자 요청에 따른 '내 위치' 버튼 추가 및 안내 🔥
-    if st.button("📍 내 위치 (GPS) 이동", use_container_width=True):
-        st.info("💡 **안내:** 브라우저 보안 정책상 좌측 사이드바 버튼만으로는 기기의 GPS를 바로 읽어올 수 없습니다. \n\n**오른쪽 지도 화면의 좌측 상단 모서리에 있는 '📍(GPS 아이콘)'**을 직접 클릭하시면 지도가 내 위치로 이동하며 조준경이 맞춰집니다.")
-
+    st.caption("구글 어스 좌표(위도, 경도)를 복사해 넣거나 주소를 입력하세요.")
     with st.form("jump_form", clear_on_submit=False):
         c_jmp, c_btn = st.columns([3, 1])
-        with c_jmp: jump_q = st.text_input("공간 이동", value=sd.map_jump_q, placeholder="예: 35.1796, 129.0756", label_visibility="collapsed")
-        with c_btn: jump_submit = st.form_submit_button("이동", use_container_width=True)
+        with c_jmp:
+            jump_q = st.text_input("공간 이동", value=sd.map_jump_q, placeholder="예: 35.1796, 129.0756", label_visibility="collapsed")
+        with c_btn:
+            jump_submit = st.form_submit_button("이동", use_container_width=True)
         if jump_submit and jump_q:
-            lat_lon = parse_coord_input(jump_q)
-            if lat_lon[0] is not None:
-                sd.base_center = list(lat_lon)
-                sd.crosshair_center = list(lat_lon)
+            la, lo = parse_coord_input(jump_q)
+            if la is None:
+                try:
+                    loc = Nominatim(user_agent="b_master", timeout=5).geocode(jump_q)
+                    if loc:
+                        la, lo = loc.latitude, loc.longitude
+                except Exception:
+                    pass
+            if la is not None:
+                sd.base_center = [la, lo]
+                sd.crosshair_center = [la, lo]
                 sd.map_jump_q = jump_q
                 sd.map_key += 1
                 st.rerun()
             else:
-                loc = Nominatim(user_agent="b_master").geocode(jump_q)
-                if loc: 
-                    sd.base_center = [loc.latitude, loc.longitude]
-                    sd.crosshair_center = [loc.latitude, loc.longitude]
-                    sd.map_jump_q = jump_q
-                    sd.map_key += 1
-                    st.rerun()
-                else: st.toast("검색 실패! 구글 어스에서 좌표를 복사해서 넣어주세요.", icon="❌")
+                st.toast("검색 실패! 좌표를 복사해서 넣어주세요.", icon="❌")
 
     st.divider()
     tab1, tab2 = st.tabs(["📝 시설 관리", "📡 RF 분석"])
 
-    # ---------- TAB 1: 시설 등록/수정 ----------
     with tab1:
-        st.markdown('<span class="btn-blue"></span>', unsafe_allow_html=True)
-        if st.button("🎯 1. 조준경 위치 추출 (신규/수정)", use_container_width=True):
-            sd.in_t_la, sd.in_t_lo = sd.crosshair_center
-            sd.base_center = [sd.in_t_la, sd.in_t_lo] 
-            try:
-                loc = Nominatim(user_agent="b_master").reverse(f"{sd.in_t_la}, {sd.in_t_lo}")
-                if loc: sd.in_v_addr = loc.address
-            except: pass
-            sd.temp_active = True
-            sd.temp_lat, sd.temp_lon = sd.crosshair_center
-            st.toast("📍 조준경 위치가 성공적으로 추출되었습니다!", icon="✅")
-            st.rerun()
-            
-        if st.button("🔄 2. 입력창 초기화", use_container_width=True): 
-            sd.m_mode = "신규 등록"
-            sd.target_nm = None
-            sd.in_v_nm = ""
-            sd.in_reg_direct = ""
-            sd.in_v_pwr = ""
-            sd.temp_active = False
-            sd.show_los_chart = False
-            for s in SL: sd[f"ch_{s}"] = ""
-            st.rerun()
+        if sd.is_admin:
+            render_facility_tab()
+        else:
+            st.info("편집 비밀번호를 입력하면 등록/수정/삭제가 가능합니다.")
 
-        if sd.in_t_la != 0.0 and sd.in_t_lo != 0.0:
-            st.markdown("<div style='padding:5px 0;'>", unsafe_allow_html=True)
-            st.markdown(f"**📋 위치 정보 원클릭 복사** ({sd.target_nm if sd.target_nm else '신규 위치'})")
-            c_copy1, c_copy2 = st.columns(2)
-            with c_copy1:
-                st.caption("📍 좌표 (위도, 경도)")
-                st.code(f"{sd.in_t_la}, {sd.in_t_lo}", language="text")
-            with c_copy2:
-                st.caption("🏠 주소")
-                addr_text = sd.get("in_v_addr", "")
-                st.code(addr_text if addr_text else "주소 정보 없음", language="text")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        st.markdown("<hr style='margin: 10px 0;'>", unsafe_allow_html=True)
-        st.radio("작업 모드 선택", ["신규 등록", "정보 수정", "데이터 삭제"], key="m_mode", horizontal=True)
-
-        if sd.m_mode == "데이터 삭제":
-            st.error(f"'{sd.target_nm}' 시설을 영구 삭제합니다.")
-            st.markdown('<span class="btn-red"></span>', unsafe_allow_html=True)
-            if st.button("🚨 삭제 실행", use_container_width=True) and sd.target_nm:
-                sd.df = sd.df[sd.df['이름'] != sd.target_nm]
-                save_db(sd.df)
-                sd.target_nm = None
-                st.rerun()
-
-        st.text_input("지역 (장부 분류용)", key="in_reg_direct")
-        
-        with st.expander("📻 전파누리 API 연동 (자동 주파수 추출)", expanded=True):
-            # 🔥 API Key 입력창 완전 삭제 완료 🔥
-            st.text_input("시/도 (예: 부산광역시)", key="api_sido")
-            st.text_input("시/군/구 (예: 연제구)", key="api_sgg")
-            if st.button("⚡ 주파수 한방에 원격 긁어오기", use_container_width=True):
-                if sd.api_sido:
-                    with st.spinner("전국 라디오 주파수 대역 매핑 중..."):
-                        # 수정된 함수 호출 (UI에서 API키를 넘기지 않음)
-                        extracted_rf = grab_all_radio_frequencies_api(sd.api_sido, sd.api_sgg)
-                        count = 0
-                        for k, v in extracted_rf.items():
-                            if v:
-                                sd[f"ch_{k}"] = v
-                                count += 1
-                        if count > 0:
-                            st.success(f"총 {count}개 확장 채널 주파수 로드 완료!")
-                            st.rerun()
-                else: st.error("최소 시/도 정보를 입력해 주십시오.")
-
-        st.text_input("시설명", key="in_v_nm")
-        c_cat, c_pwr = st.columns(2)
-        with c_cat: st.radio("구분", ["송신소", "중계소"], key="in_v_cat", horizontal=True)
-        with c_pwr: st.text_input("출력 (예: 2.5KW, 20W)", key="in_v_pwr")
-        st.text_area("주소 입력 (수동 편집 가능)", key="in_v_addr", height=70)
-
-        with st.expander("📺 DTV & UHD 채널 입력"):
-            c1, c2 = st.columns(2)
-            with c1: 
-                st.markdown("**DTV**")
-                for s in SL_DTV: st.text_input(s, key=f"ch_{s}")
-            with c2: 
-                st.markdown("**UHD**")
-                for s in SL_UHD: st.text_input(s, key=f"ch_{s}")
-                
-        with st.expander("📻 DMB & 확장 FM 채널 입력", expanded=True):
-            st.markdown("**DMB**")
-            c_dmb1, c_dmb2, c_dmb3 = st.columns(3)
-            with c_dmb1: st.text_input(SL_DMB[0], key=f"ch_{SL_DMB[0]}")
-            with c_dmb2: st.text_input(SL_DMB[1], key=f"ch_{SL_DMB[1]}")
-            with c_dmb3: st.text_input(SL_DMB[2], key=f"ch_{SL_DMB[2]}")
-            
-            st.markdown(f"**FM 라디오 (총 {len(SL_FM)}개 채널)**")
-            c_fm1, c_fm2 = st.columns(2)
-            for i, s in enumerate(SL_FM):
-                with c_fm1 if i % 2 == 0 else c_fm2: st.text_input(s, key=f"ch_{s}") 
-
-        st.markdown('<span class="btn-green"></span>', unsafe_allow_html=True)
-        if st.button("✅ 3. 데이터 통합 저장 (구글시트 실시간 연동)", use_container_width=True):
-            if sd.in_v_nm and sd.in_reg_direct:
-                v = [sd.in_reg_direct, sd.in_v_cat, sd.in_v_nm, sd.in_v_pwr] + [sd[f"ch_{s}"] for s in SL] + [str(sd.in_t_la), str(sd.in_t_lo), sd.in_v_addr]
-                if sd.m_mode == "정보 수정" and sd.target_nm: 
-                    sd.df.loc[sd.df['이름'] == sd.target_nm, CL] = v
-                else: 
-                    sd.df = pd.concat([sd.df, pd.DataFrame([v], columns=CL)], ignore_index=True)
-                save_db(sd.df)
-                sd.target_nm = sd.in_v_nm
-                sd.temp_active = False
-                st.success("데이터가 구글 클라우드 시트에 성공적으로 동기화되었습니다!")
-                st.rerun()
-            else: st.error("지역명 또는 시설명이 비어있습니다.")
-
-    # ---------- TAB 2: RF 기술 분석 ----------
+    # ---------- TAB 2: RF 분석 ----------
     with tab2:
-        st.markdown("### 🔍 가시권(LOS) 단면도")
-        if sd.target_nm:
+        st.subheader("🧮 물리 채널 ➜ 주파수")
+        ch = st.number_input("CH 번호 (14~69)", 14, 69, 14, key="conv_ch")
+        f_center = 473 + (ch - 14) * 6
+        st.success(f"CH {ch}: {ch and 470 + (ch-14)*6}~{476 + (ch-14)*6} MHz (중심 {f_center} MHz)")
+        st.divider()
+
+        st.subheader("📡 가까운 송신소 추천")
+        st.caption("지도 중앙 조준경 기준 · 어느 방향으로 안테나를 세울지 보여줍니다.")
+        near = nearest_stations(sd.df, *sd.crosshair_center)
+        if not near.empty:
+            st.dataframe(near.round(1), hide_index=True, use_container_width=True)
+            top = near.iloc[0]
+            st.info(f"가장 가까운 곳: **{top['이름']}** · {top['거리(km)']:.1f} km · 안테나를 **{top['안테나 방향(°)']:.0f}°** 방향으로")
+        else:
+            st.caption("좌표가 등록된 시설이 없습니다.")
+        st.divider()
+
+        st.subheader("🔍 지형 기반 가시권(LOS) 분석")
+        if sd.target_id:
             st.markdown(f"**기준 송신소:** <span style='color:#1864ab; font-weight:bold;'>{sd.target_nm}</span>", unsafe_allow_html=True)
-            st.markdown("👉 **지도 중앙 조준경까지의 가시권 분석**")
             sd.show_los_chart = st.toggle("🚀 가시선 분석 켜기", value=sd.show_los_chart)
             if sd.show_los_chart:
+                h_tx = st.number_input("송신 안테나 높이 (m, 지상고)", 0.0, 500.0, 50.0, step=5.0)
+                h_rx = st.number_input("수신 안테나 높이 (m, 지상고)", 0.0, 100.0, 10.0, step=1.0)
                 dist_km = geodesic((sd.in_t_la, sd.in_t_lo), sd.crosshair_center).km
-                bear = calculate_bearing(sd.in_t_la, sd.in_t_lo, sd.crosshair_center[0], sd.crosshair_center[1])
-                c1, c2 = st.columns(2)
-                c1.metric("수신 거리", f"{dist_km:.2f} km")
-                c2.metric("방위각", f"{bear:.1f}°")
+                bear = calculate_bearing(sd.in_t_la, sd.in_t_lo, *sd.crosshair_center)
+                m1, m2 = st.columns(2)
+                m1.metric("수신 거리", f"{dist_km:.2f} km")
+                m2.metric("방위각", f"{bear:.1f}°")
                 if dist_km > 0.1:
-                    fresnel_r = 17.32 * math.sqrt(dist_km / (4 * 0.5))
-                    earth_bulge = (dist_km * dist_km) / 50.96 
-                    st.caption(f"프레넬 반경: **{fresnel_r:.1f}m** | 지구 곡률: **{earth_bulge:.1f}m**")
-                    dist_pts = [dist_km * i / 20 for i in range(21)]
-                    bulge_pts = [(d1 * (dist_km - d1)) / 17.0 for d1 in dist_pts]
-                    st.area_chart(pd.DataFrame({'가림고(m)': bulge_pts}, index=dist_pts), color="#ced4da", height=150)
-                    sd.show_los_line = st.checkbox("지도에 빨간색 LOS 라인 그리기", value=sd.show_los_line)
-        else: st.info("하단 표에서 기준 송신소를 먼저 클릭하세요.")
-        st.divider()
-        st.subheader("🧮 물리 채널 ➜ 주파수 변환기")
-        ch = st.number_input("CH 번호 입력 (14~69)", 14, 69, 14)
-        st.success(f"CH {ch} 중심 주파수 = **{473 + (ch-14)*6} MHz**")
+                    try:
+                        D, prof = terrain_los(sd.in_t_la, sd.in_t_lo, *sd.crosshair_center, h_tx, h_rx, f_center)
+                        st.line_chart(prof.set_index("거리(km)")[["지형+곡률(m)", "LOS 직선(m)", "LOS-0.6F1(m)"]], height=220)
+                        mid = prof.iloc[1:-1]
+                        worst = mid.loc[mid["여유(m)"].idxmin()]
+                        need = worst["0.6F1(m)"]
+                        if worst["여유(m)"] < 0:
+                            st.error(f"❌ 가시선 차단 가능성: {worst['거리(km)']:.2f}km 지점에서 {-worst['여유(m)']:.0f}m 가림")
+                        elif worst["여유(m)"] < need:
+                            st.warning(f"⚠️ 프레넬 존 침범: 최소 여유 {worst['여유(m)']:.0f}m (필요 {need:.0f}m, 0.6F1)")
+                        else:
+                            st.success(f"✅ 가시선 양호: 최소 여유 {worst['여유(m)']:.0f}m (0.6F1 = {need:.0f}m)")
+                        st.caption(f"기준 주파수 CH{ch} = {f_center} MHz · K=4/3 · DEM 해상도 약 90m, 건물·수목 미반영 → 참고용 (정밀 분석은 QGIS 권장)")
+                        sd.show_los_line = st.checkbox("지도에 빨간색 LOS 라인 그리기", value=sd.show_los_line)
+                    except Exception as e:
+                        st.error(f"고도 데이터 조회 실패: {e}")
+        else:
+            st.info("하단 표에서 기준 송신소를 먼저 클릭하세요.")
+
 
 # -----------------------------------------------------------------------------
-# 5. 메인 화면 렌더링 (folium 지도)
+# 5. 메인 화면 (folium 지도)
 # -----------------------------------------------------------------------------
 res_df = get_filtered_sorted_df(sd.df, sd.sel_reg, sd.ch_search)
 l_map = {"일반": "m", "위성": "s", "위성+이름": "y"}
@@ -441,20 +809,13 @@ if sd.map_layer == "특수지형도":
     tile_url = 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png'
     attr = 'Map style: &copy; OpenTopoMap'
 else:
-    tile_url = f'http://mt1.google.com/vt/lyrs={l_map[sd.map_layer]}&hl=ko&x={{x}}&y={{y}}&z={{z}}'
+    tile_url = f'https://mt1.google.com/vt/lyrs={l_map[sd.map_layer]}&hl=ko&x={{x}}&y={{y}}&z={{z}}'
     attr = 'Google'
 
 m = folium.Map(location=sd.base_center, zoom_start=sd.base_zoom, tiles=tile_url, attr=attr)
-
-# 🔥 [NEW] GPS 내 위치 이동 버튼 (지도 좌측 상단 렌더링) 🔥
-# 브라우저에서 이 버튼(📍 아이콘)을 누르면 실제 GPS를 통해 지도가 이동합니다.
-plugins.LocateControl(
-    position="topleft",
-    drawCircle=False,
-    showPopup=False,
-    strings={"title": "📍 내 위치로 이동 (GPS)"},
-    locateOptions={"enableHighAccuracy": True, "setView": True, "maxZoom": 16}
-).add_to(m)
+plugins.LocateControl(position="topleft", drawCircle=False, showPopup=False,
+                      strings={"title": "내 위치로 이동 (GPS)"},
+                      locateOptions={"enableHighAccuracy": True, "setView": True, "maxZoom": 16}).add_to(m)
 
 crosshair_html = """
 <div style="position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 40px; height: 40px; border: 2px solid red; border-radius: 50%; pointer-events: none; z-index: 1000;">
@@ -467,53 +828,46 @@ if sd.show_crosshair:
 
 for _, r in res_df.iterrows():
     lat, lon = safe_float(r['위도']), safe_float(r['경도'])
-    if lat == 0.0: continue
-    
-    if sd.show_los_chart and sd.show_los_line and sd.target_nm == r['이름']:
+    if lat == 0.0:
+        continue
+    if sd.show_los_chart and sd.show_los_line and sd.target_id == r['ID']:
         if geodesic((lat, lon), sd.crosshair_center).km > 0.1:
             folium.PolyLine(locations=[[lat, lon], sd.crosshair_center], color='red', weight=2.5, dash_array='5, 5').add_to(m)
-    folium.Marker([lat, lon], icon=folium.Icon(color='red' if r['구분']=='송신소' else 'blue'), popup=folium.Popup(generate_popup_html(r), max_width=400)).add_to(m)
+    folium.Marker([lat, lon], icon=folium.Icon(color='red' if r['구분'] == '송신소' else 'blue'),
+                  popup=folium.Popup(generate_popup_html(r), max_width=400)).add_to(m)
 
-if sd.temp_active: 
+if sd.temp_active:
     folium.Marker([sd.temp_lat, sd.temp_lon], icon=folium.Icon(color='lightgray', icon='info-sign')).add_to(m)
 
-# 지도가 GPS 위치로 이동하면 중앙 조준경(center)도 자동으로 해당 위치를 타겟팅합니다.
 map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}", returned_objects=["center"])
-
 if map_res and map_res.get("center"):
     sd.crosshair_center = [map_res["center"]["lat"], map_res["center"]["lng"]]
 
 # -----------------------------------------------------------------------------
-# 6. 표 데이터 렌더링 및 다운로드
+# 6. 표 렌더링 및 다운로드
 # -----------------------------------------------------------------------------
+render_upload()
+
 st.subheader("📊 전국 방송 시설 데이터 현황")
 if not res_df.empty:
-    display_df = res_df.copy()
-    
-    cols_to_clean_int = SL_DTV + SL_UHD + SL_DMB
-    for c in cols_to_clean_int:
-        if c in display_df.columns:
-            display_df[c] = display_df[c].apply(lambda x: str(int(float(x))) if str(x).replace('.', '', 1).isdigit() else x)
-            
-    cols_to_clean_float = SL_FM
-    for c in cols_to_clean_float:
-        if c in display_df.columns:
-            display_df[c] = display_df[c].apply(lambda x: f"{float(x):.1f}" if str(x).replace('.', '', 1).isdigit() else x)
+    display_df = res_df.drop(columns=['ID']).copy()
+    for c in SL_DTV + SL_UHD + SL_DMB:
+        display_df[c] = display_df[c].apply(lambda x: str(int(float(x))) if str(x).replace('.', '', 1).isdigit() else x)
+    for c in SL_FM:
+        display_df[c] = display_df[c].apply(lambda x: f"{float(x):.1f}" if str(x).replace('.', '', 1).isdigit() else x)
 
     event = st.dataframe(
-        display_df.style.apply(lambda row: [f"background-color: {'#fff0f0' if row['구분']=='송신소' else '#f0f7ff'}; color: {'#cc0000' if row['구분']=='송신소' else '#0066cc'};" for _ in row], axis=1), 
-        use_container_width=True, on_select="rerun", selection_mode="single-row", hide_index=True, key="main_table"
-    )
+        display_df.style.apply(lambda row: [f"background-color: {'#fff0f0' if row['구분']=='송신소' else '#f0f7ff'}; color: {'#cc0000' if row['구분']=='송신소' else '#0066cc'};" for _ in row], axis=1),
+        use_container_width=True, on_select="rerun", selection_mode="single-row", hide_index=True, key="main_table")
 
     if event and event.selection and event.selection.rows:
         idx = event.selection.rows[0]
         if idx < len(res_df):
-            sel_name = res_df.iloc[idx]['이름']
-            if sd.get('target_nm') != sel_name:
-                sd.target_nm = sel_name 
-                sel = res_df.iloc[idx]
+            sel = res_df.iloc[idx]
+            if sd.get('target_id') != sel['ID']:
+                sd.target_id, sd.target_nm = sel['ID'], sel['이름']
                 sd.temp_active = False
-                sd.show_los_chart = False 
+                sd.show_los_chart = False
                 sd.in_t_la = safe_float(sel.get('위도', 0.0))
                 sd.in_t_lo = safe_float(sel.get('경도', 0.0))
                 sd.base_center = [sd.in_t_la, sd.in_t_lo]
@@ -523,5 +877,11 @@ if not res_df.empty:
                 st.rerun()
 
     c1, c2 = st.columns(2)
-    with c1: st.download_button("📥 전체 컬럼 엑셀 백업용 CSV 다운로드", data=res_df.to_csv(index=False, encoding='utf-8-sig'), file_name="stations_expanded.csv", use_container_width=True)
-    with c2: st.download_button("🌍 Google Earth 연동 KML 익스포트", data='<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>' + "".join([f"<Placemark><name>{r['이름']}</name><Point><coordinates>{r['경도']},{r['위도']},0</coordinates></Point></Placemark>" for _, r in res_df.iterrows()]) + "</Document></kml>", file_name="stations.kml", use_container_width=True)
+    with c1:
+        st.download_button("📥 CSV 백업 다운로드", data=res_df.to_csv(index=False, encoding='utf-8-sig'),
+                           file_name="stations_expanded.csv", use_container_width=True)
+    with c2:
+        kml = ('<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
+               + "".join(f"<Placemark><name>{escape(str(r['이름']))}</name><Point><coordinates>{r['경도']},{r['위도']},0</coordinates></Point></Placemark>" for _, r in res_df.iterrows())
+               + "</Document></kml>")
+        st.download_button("🌍 Google Earth KML 내보내기", data=kml, file_name="stations.kml", use_container_width=True)
