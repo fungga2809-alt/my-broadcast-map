@@ -12,6 +12,8 @@ import requests
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 from streamlit_gsheets import GSheetsConnection
+from branca.element import MacroElement
+from jinja2 import Template
 
 # -----------------------------------------------------------------------------
 # 1. 페이지 설정 및 전역 변수
@@ -45,6 +47,23 @@ SL = SL_DTV + SL_UHD + SL_DMB + SL_FM
 CL = ['ID', '지역', '구분', '이름', '출력(W)'] + SL + ['위도', '경도', '주소', '출처', '확인일', '좌표확인']
 DB = 'stations.csv'
 sd = st.session_state
+
+
+class CrosshairPopupHider(MacroElement):
+    """마커 팝업이 열려 있는 동안 중앙 조준경을 숨기고, 닫으면 다시 보여줍니다."""
+    _template = Template("""
+    {% macro script(this, kwargs) %}
+    (function () {
+        var mp = {{ this._parent.get_name() }};
+        function setCross(show) {
+            var e = document.getElementById('crosshair');
+            if (e) { e.style.display = show ? 'block' : 'none'; }
+        }
+        mp.on('popupopen', function () { setCross(false); });
+        mp.on('popupclose', function () { setCross(true); });
+    })();
+    {% endmacro %}
+    """)
 
 
 def secret(name, default=""):
@@ -861,13 +880,14 @@ plugins.LocateControl(position="topleft", drawCircle=False, showPopup=False,
                       locateOptions={"enableHighAccuracy": True, "setView": True, "maxZoom": 16}).add_to(m)
 
 crosshair_html = """
-<div style="position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 40px; height: 40px; border: 2px solid red; border-radius: 50%; pointer-events: none; z-index: 1000;">
+<div id="crosshair" style="position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 40px; height: 40px; border: 2px solid red; border-radius: 50%; pointer-events: none; z-index: 1000;">
     <div style="position: absolute; top: 50%; left: -10px; width: 60px; height: 2px; background: red;"></div>
     <div style="position: absolute; top: -10px; left: 50%; width: 2px; height: 60px; background: red;"></div>
 </div>
 """
 if sd.show_crosshair:
     m.get_root().html.add_child(folium.Element(crosshair_html))
+    m.add_child(CrosshairPopupHider())
 
 for _, r in res_df.iterrows():
     lat, lon = safe_float(r['위도']), safe_float(r['경도'])
