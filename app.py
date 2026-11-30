@@ -335,9 +335,11 @@ HDR_LOOKUP.update({
 })
 
 
-def norm_name(n):
-    """같은 장소 판별용 이름 정규화: '장산 TVR' / '장산 중계소' / '장산(송)' -> '장산'"""
-    t = re.sub(r"\(.*?\)", "", str(n))
+def norm_name(n, keep_paren=False):
+    """같은 장소 판별용 이름 정규화. keep_paren=True 면 '(KNN)' 같은 괄호 표기를 남겨 구별."""
+    t = re.sub(r"\(송\)", "", str(n))
+    if not keep_paren:
+        t = re.sub(r"\(.*?\)", "", t)
     t = re.sub(r"간이중계소|송중계소|중계소|송신소|중계국|DTVR|TVR|UHD|송신", "", t, flags=re.I)
     return re.sub(r"[\s\-_·.]", "", t)
 
@@ -370,17 +372,54 @@ def prepare_upload(raw):
     return df.reset_index(drop=True), ""
 
 
-def plan_merge(cur, up, overwrite=False):
-    """업로드 행을 기존 데이터에 병합. 같은 지역 + 정규화한 이름이 같으면 한 행으로 합침."""
+def plan_merge(cur, up, overwrite=False, ignore_region=False):
+    """
+    업로드 행을 기존 데이터에 병합.
+    - 같은 지역 + 같은 이름(괄호 표기 포함)이면 병합
+    - 괄호만 다른 후보가 여러 개(예: 정관(KBS/MBC), 정관(KNN))이거나,
+      다른 지역에 같은 이름이 있으면 자동 병합하지 않고 '보류' 목록으로 돌려줌 (잘못 섞이는 것 방지)
+    반환: (병합결과, 신규수, 병합수, 충돌표, 보류표)
+    """
     cur = cur.copy().reset_index(drop=True)
-    key = lambda reg, nm: f"{str(reg).strip()}|{norm_name(nm)}"
-    keys = {key(r['지역'], r['이름']): i for i, r in cur.iterrows()}
+    pre = lambda reg: "" if ignore_region else str(reg).strip() + "|"
+    strict, loose, byname = {}, {}, {}
+
+    def register(i):
+        reg, nm = cur.at[i, '지역'], cur.at[i, '이름']
+        strict.setdefault(pre(reg) + norm_name(nm, True), []).append(i)
+        loose.setdefault(pre(reg) + norm_name(nm, False), []).append(i)
+        byname.setdefault(norm_name(nm, False), []).append(i)
+
+    for i in range(len(cur)):
+        register(i)
+
     n_new = n_merge = 0
-    conflicts = []
+    conflicts, held = [], []
     for _, r in up.iterrows():
-        k = key(r['지역'], r['이름'])
-        if k in keys:
-            i = keys[k]
+        sk, lk = pre(r['지역']) + norm_name(r['이름'], True), pre(r['지역']) + norm_name(r['이름'], False)
+        i = None
+        cand = strict.get(sk, [])
+        if len(cand) == 1:
+            i = cand[0]
+        elif len(cand) > 1:
+            held.append({'지역': r['지역'], '이름': r['이름'], '사유': '이름이 같은 기존 행이 여러 개'})
+            continue
+        else:
+            cand = loose.get(lk, [])
+            if len(cand) == 1:
+                i = cand[0]
+            elif len(cand) > 1:
+                names = ", ".join(str(cur.at[j, '이름']) for j in cand)
+                held.append({'지역': r['지역'], '이름': r['이름'], '사유': f'비슷한 기존 행이 여러 개: {names}'})
+                continue
+            elif not ignore_region:
+                others = byname.get(norm_name(r['이름'], False), [])
+                if others:
+                    where = ", ".join(f"{cur.at[j, '지역']} {cur.at[j, '이름']}" for j in others)
+                    held.append({'지역': r['지역'], '이름': r['이름'], '사유': f'다른 지역에 같은 이름이 있음: {where}'})
+                    continue
+
+        if i is not None:
             n_merge += 1
             for c in UP_FIELDS:
                 nv = r[c]
@@ -406,9 +445,9 @@ def plan_merge(cur, up, overwrite=False):
             if not row['좌표확인']:
                 row['좌표확인'] = '미확인'
             cur.loc[len(cur)] = [row[c] for c in CL]
-            keys[k] = len(cur) - 1
+            register(len(cur) - 1)
             n_new += 1
-    return cur, n_new, n_merge, pd.DataFrame(conflicts)
+    return cur, n_new, n_merge, pd.DataFrame(conflicts), pd.DataFrame(held)
 
 
 # ---- 3-4. DB 입출력 ------------------------------------------------------
@@ -645,6 +684,7 @@ def render_upload():
                    "'TVR', '중계소', '(송)' 등을 빼고 비교해 한 행으로 합칩니다.")
         up_file = st.file_uploader("파일 선택 (.csv / .xlsx)", type=["csv", "xlsx"], key=f"up_{sd.up_key}")
         overwrite = st.checkbox("값이 다르면 업로드 값으로 덮어쓰기 (기본: 기존 값 유지)", value=False)
+        ignore_region = st.checkbox("지역이 달라도 이름이 같으면 같은 장소로 보기 (예: 부산/경남 양산)", value=False)
         if up_file is None:
             return
         try:
@@ -663,9 +703,12 @@ def render_upload():
         if up is None:
             st.error(err)
             return
-        merged, n_new, n_merge, conf = plan_merge(sd.df, up, overwrite)
+        merged, n_new, n_merge, conf, held = plan_merge(sd.df, up, overwrite, ignore_region)
         no_xy = int(((up['위도'] == "") | (up['경도'] == "")).sum())
-        st.markdown(f"**미리보기:** 신규 {n_new}건 · 기존과 병합 {n_merge}건 · 값 충돌 {len(conf)}건")
+        st.markdown(f"**미리보기:** 신규 {n_new}건 · 기존과 병합 {n_merge}건 · 값 충돌 {len(conf)}건 · 보류 {len(held)}건")
+        if len(held):
+            st.warning("아래 행은 기존 데이터와 섞일 위험이 있어 **이번에 반영하지 않습니다.** 시트에서 이름/지역을 맞춘 뒤 다시 올리세요.")
+            st.dataframe(held, hide_index=True, use_container_width=True)
         if no_xy:
             st.warning(f"{no_xy}건은 좌표가 없어 지도에 표시되지 않습니다 (표에는 나옴). 좌표 확인 후 입력하세요.")
         st.dataframe(up.drop(columns=['ID']), hide_index=True, use_container_width=True)
@@ -674,7 +717,7 @@ def render_upload():
             st.dataframe(conf, hide_index=True, use_container_width=True)
         if st.button("✅ 업로드 반영 (구글시트 저장)", use_container_width=True):
             fresh = load_db()                                  # 동료 수정분 보호
-            merged, *_ = plan_merge(fresh, up, overwrite)
+            merged, *_ = plan_merge(fresh, up, overwrite, ignore_region)
             ok, msg = save_db(merged)
             sd.df = merged
             sd.up_key += 1
