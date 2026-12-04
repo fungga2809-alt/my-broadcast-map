@@ -115,7 +115,11 @@ if sd.get('pending_update'):
     sd.in_chk_date = str(sel.get('확인일', "")).replace("nan", "")
     _cc = str(sel.get('좌표확인', "")).strip()
     if _cc not in ("미확인", "확인"):      # 기존 데이터(빈 값)는 좌표가 있으면 '확인'으로 간주
-        _cc = "확인" if safe_float(sel.get('위도', 0)) != 0.0 else "미확인"
+        try:
+            _has_xy = float(sel.get('위도', 0) or 0) != 0.0
+        except Exception:
+            _has_xy = False
+        _cc = "확인" if _has_xy else "미확인"
     sd.in_coord_chk = _cc
     sd.pending_update = None
 
