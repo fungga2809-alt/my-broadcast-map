@@ -142,7 +142,7 @@ if 'init' not in sd:
     sd['init'] = True
 
 # 앱 업데이트로 새로 생긴 설정값: 이미 열려 있던 세션에도 기본값을 채움
-for _k, _v in {'show_measure': True, 'api_multi': [], 'api_jusocode': "", 'api_unmatched': [], 'api_raw': "",
+for _k, _v in {'show_measure': True, 'view_center': sd.get('base_center', [35.1796, 129.0756]), 'view_zoom': 14, 'api_multi': [], 'api_jusocode': "", 'api_unmatched': [], 'api_raw': "",
                'in_src': "", 'in_chk_date': "", 'in_coord_chk': "미확인", 'up_key': 0, 'load_msg': "",
                'target_id': None, 'is_admin': (secret("ADMIN_PW") == "")}.items():
     if _k not in sd:
@@ -682,6 +682,7 @@ def render_facility_tab():
     if st.button("🎯 1. 조준경 위치 추출 (신규/수정)", use_container_width=True):
         sd.in_t_la, sd.in_t_lo = sd.crosshair_center
         sd.base_center = [sd.in_t_la, sd.in_t_lo]
+        sd.view_center = [sd.in_t_la, sd.in_t_lo]
         try:
             loc = Nominatim(user_agent="b_master", timeout=5).reverse(f"{sd.in_t_la}, {sd.in_t_lo}")
             if loc:
@@ -951,7 +952,9 @@ with st.sidebar:
 
     st.divider()
     regs = sorted(sd.df['지역'].unique().tolist()) if not sd.df.empty else []
-    sd.sel_reg = st.selectbox("🗺️ 지역 필터", ["전체"] + regs)
+    _opts = ["전체"] + regs
+    sd.sel_reg = st.selectbox("🗺️ 지역 필터", _opts,
+                              index=_opts.index(sd.sel_reg) if sd.get('sel_reg') in _opts else 0)
     sd.ch_search = st.text_input("🔎 내 장부 검색", placeholder="저장된 시설명, 주소 등")
 
     st.markdown("**🌍 원하는 위치로 지도 이동**")
@@ -973,6 +976,7 @@ with st.sidebar:
                     pass
             if la is not None:
                 sd.base_center = [la, lo]
+                sd.view_center = [la, lo]
                 sd.crosshair_center = [la, lo]
                 sd.map_jump_q = jump_q
                 sd.map_key += 1
@@ -1092,11 +1096,19 @@ if _want_line and sd.get('target_id'):
     if not _t.empty and safe_float(_t.iloc[0]['위도']) != 0.0:
         m.add_child(MeasureLine(safe_float(_t.iloc[0]['위도']), safe_float(_t.iloc[0]['경도']), _t.iloc[0]['이름']))
 
-map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}", returned_objects=["center", "zoom"])
+# 지도 HTML(초기 위치·줌)은 고정하고, 현재 보던 위치·줌은 center/zoom 으로 넘겨
+# 다시 실행돼도 지도가 처음 위치로 튀지 않게 함
+try:
+    map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}",
+                        center=sd.view_center, zoom=sd.view_zoom, returned_objects=["center", "zoom"])
+except TypeError:   # 아주 오래된 streamlit-folium
+    map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}",
+                        returned_objects=["center", "zoom"])
 if map_res and map_res.get("center"):
     sd.crosshair_center = [map_res["center"]["lat"], map_res["center"]["lng"]]
+    sd.view_center = list(sd.crosshair_center)
 if map_res and map_res.get("zoom"):
-    sd.base_zoom = int(map_res["zoom"])      # 다른 위치로 이동해도 보던 확대 수준 유지
+    sd.view_zoom = int(map_res["zoom"])
 
 # -----------------------------------------------------------------------------
 # 6. 표 렌더링 및 다운로드
@@ -1127,6 +1139,7 @@ if not res_df.empty:
                 sd.in_t_la = safe_float(sel.get('위도', 0.0))
                 sd.in_t_lo = safe_float(sel.get('경도', 0.0))
                 sd.base_center = [sd.in_t_la, sd.in_t_lo]
+                sd.view_center = [sd.in_t_la, sd.in_t_lo]
                 sd.crosshair_center = [sd.in_t_la, sd.in_t_lo]
                 sd.map_key += 1
                 sd.pending_update = sel.to_dict()
