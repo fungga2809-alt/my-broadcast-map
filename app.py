@@ -136,13 +136,13 @@ if 'init' not in sd:
         'temp_active': False, 'temp_lat': 0.0, 'temp_lon': 0.0,
         'show_crosshair': True, 'show_los_chart': False, 'show_los_line': True, 'map_jump_q': "",
         'pending_update': None,
-        'is_admin': (secret("ADMIN_PW") == ""), 'show_measure': True,   # 비밀번호 미설정이면 누구나 편집
+        'is_admin': (secret("ADMIN_PW") == ""), 'show_measure': False,   # 비밀번호 미설정이면 누구나 편집
         'load_msg': "", 'api_raw': "", 'api_unmatched': [], 'api_multi': [], 'api_jusocode': "", 'in_src': "", 'in_chk_date': "", 'in_coord_chk': "미확인", 'up_key': 0,
     })
     sd['init'] = True
 
 # 앱 업데이트로 새로 생긴 설정값: 이미 열려 있던 세션에도 기본값을 채움
-for _k, _v in {'show_measure': True, 'view_center': sd.get('base_center', [35.1796, 129.0756]), 'view_zoom': 14, 'api_multi': [], 'api_jusocode': "", 'api_unmatched': [], 'api_raw': "",
+for _k, _v in {'show_measure': False, 'view_center': sd.get('base_center', [35.1796, 129.0756]), 'view_zoom': 14, 'api_multi': [], 'api_jusocode': "", 'api_unmatched': [], 'api_raw': "",
                'in_src': "", 'in_chk_date': "", 'in_coord_chk': "미확인", 'up_key': 0, 'load_msg': "",
                'target_id': None, 'is_admin': (secret("ADMIN_PW") == "")}.items():
     if _k not in sd:
@@ -683,6 +683,7 @@ def render_facility_tab():
         sd.in_t_la, sd.in_t_lo = sd.crosshair_center
         sd.base_center = [sd.in_t_la, sd.in_t_lo]
         sd.view_center = [sd.in_t_la, sd.in_t_lo]
+        sd.view_zoom = 16
         try:
             loc = Nominatim(user_agent="b_master", timeout=5).reverse(f"{sd.in_t_la}, {sd.in_t_lo}")
             if loc:
@@ -994,6 +995,7 @@ with st.sidebar:
             if la is not None:
                 sd.base_center = [la, lo]
                 sd.view_center = [la, lo]
+                sd.view_zoom = 16
                 sd.crosshair_center = [la, lo]
                 sd.map_jump_q = jump_q
                 if hit is not None and not isinstance(hit, str):
@@ -1084,7 +1086,7 @@ else:
 
 m = folium.Map(location=sd.base_center, zoom_start=sd.base_zoom, tiles=None)
 m.get_root().header.add_child(folium.Element("<style>.leaflet-container{background:#e9ecef !important;}</style>"))
-folium.TileLayer(tiles=tile_url, attr=attr, subdomains=subs, max_zoom=20,
+folium.TileLayer(tiles=tile_url, attr=attr, subdomains=subs, max_zoom=21, max_native_zoom=18,
                  keepBuffer=6,               # 화면 밖 타일을 더 많이 미리 보관 → 이동 시 흰 영역 감소
                  updateWhenZooming=False,    # 줌 애니메이션 중 불필요한 타일 요청 줄임
                  ).add_to(m)
@@ -1167,6 +1169,7 @@ if not res_df.empty:
                 sd.in_t_lo = safe_float(sel.get('경도', 0.0))
                 sd.base_center = [sd.in_t_la, sd.in_t_lo]
                 sd.view_center = [sd.in_t_la, sd.in_t_lo]
+                sd.view_zoom = 16
                 sd.crosshair_center = [sd.in_t_la, sd.in_t_lo]
                 sd.map_key += 1
                 sd.pending_update = sel.to_dict()
