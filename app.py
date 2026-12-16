@@ -1123,8 +1123,13 @@ if _want_line and sd.get('target_id'):
     if not _t.empty and safe_float(_t.iloc[0]['위도']) != 0.0:
         m.add_child(MeasureLine(safe_float(_t.iloc[0]['위도']), safe_float(_t.iloc[0]['경도']), _t.iloc[0]['이름']))
 
-# 지도 HTML(초기 위치·줌)은 고정하고, 현재 보던 위치·줌은 center/zoom 으로 넘겨
-# 다시 실행돼도 지도가 처음 위치로 튀지 않게 함
+# center/zoom 은 '일부러 이동할 때'와 '지도 바탕이 새로 만들어질 때'만 바꿔서 넘긴다.
+# (지도가 돌려준 값을 매번 되돌려 넣으면 지도가 스스로 확대·축소를 반복하는 문제가 생김)
+_sig = (sd.map_layer, sd.show_crosshair, sd.get('target_id') if _want_line else None, sd.map_key)
+if sd.get('map_sig') is not None and sd.map_sig != _sig and sd.get('cur_center'):
+    sd.view_center = list(sd.cur_center)        # 바탕이 바뀌어도 보던 위치·배율 유지
+    sd.view_zoom = int(sd.get('cur_zoom', sd.view_zoom))
+sd.map_sig = _sig
 try:
     map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}",
                         center=sd.view_center, zoom=sd.view_zoom, feature_group_to_add=fg,
@@ -1135,9 +1140,9 @@ except TypeError:   # 오래된 streamlit-folium: 마커를 지도에 직접 넣
                         returned_objects=["center", "zoom"])
 if map_res and map_res.get("center"):
     sd.crosshair_center = [map_res["center"]["lat"], map_res["center"]["lng"]]
-    sd.view_center = list(sd.crosshair_center)
+    sd.cur_center = list(sd.crosshair_center)    # 기억만 하고 지도에 되돌려 넣지 않음
 if map_res and map_res.get("zoom"):
-    sd.view_zoom = int(map_res["zoom"])
+    sd.cur_zoom = int(map_res["zoom"])
 
 # -----------------------------------------------------------------------------
 # 6. 표 렌더링 및 다운로드
@@ -1165,13 +1170,20 @@ if not res_df.empty:
                 sd.target_id, sd.target_nm = sel['ID'], sel['이름']
                 sd.temp_active = False
                 sd.show_los_chart = False
-                sd.in_t_la = safe_float(sel.get('위도', 0.0))
-                sd.in_t_lo = safe_float(sel.get('경도', 0.0))
-                sd.base_center = [sd.in_t_la, sd.in_t_lo]
-                sd.view_center = [sd.in_t_la, sd.in_t_lo]
-                sd.view_zoom = 16
-                sd.crosshair_center = [sd.in_t_la, sd.in_t_lo]
-                sd.map_key += 1
+                _la = safe_float(sel.get('위도', 0.0))
+                _lo = safe_float(sel.get('경도', 0.0))
+                if _la != 0.0 and _lo != 0.0:
+                    sd.in_t_la, sd.in_t_lo = _la, _lo
+                    sd.base_center = [_la, _lo]
+                    sd.view_center = [_la, _lo]
+                    sd.view_zoom = 16
+                    sd.crosshair_center = [_la, _lo]
+                    sd.map_key += 1
+                else:
+                    # 좌표가 없는 시설: 지도는 그대로 두고(0,0 아프리카 앞바다로 가지 않게) 안내만
+                    sd.in_t_la, sd.in_t_lo = sd.crosshair_center
+                    st.toast(f"'{sel['이름']}'은 좌표가 없습니다. 좌표 변환을 실행하거나, 지도에서 철탑에 조준경을 맞추고 "
+                             "'조준경 위치 추출' 후 저장하세요.", icon="📍")
                 sd.pending_update = sel.to_dict()
                 st.rerun()
 
