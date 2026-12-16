@@ -114,7 +114,7 @@ if sd.get('pending_update'):
     sd.in_src = str(sel.get('출처', "")).replace("nan", "")
     sd.in_chk_date = str(sel.get('확인일', "")).replace("nan", "")
     _cc = str(sel.get('좌표확인', "")).strip()
-    if _cc not in ("미확인", "확인"):      # 기존 데이터(빈 값)는 좌표가 있으면 '확인'으로 간주
+    if _cc not in ("미확인", "주소기반", "확인"):      # 기존 데이터(빈 값)는 좌표가 있으면 '확인'으로 간주
         try:
             _has_xy = float(sel.get('위도', 0) or 0) != 0.0
         except Exception:
@@ -255,6 +255,42 @@ def fetch_fm_by_location(lat, lon, jusocode=""):
     return result, ""
 
 
+# ---- 3-1b. 주소 -> 좌표 (카카오 로컬 API) ---------------------------------
+def _clean_addr(a):
+    a = re.sub(r"\(.*?\)", " ", str(a))
+    a = re.sub(r"\s+", " ", a).strip()
+    # '산213-8 용마산', '65-1 양산타워' 처럼 번지 뒤 설명어 제거
+    m = re.match(r"^(.*?\d+(?:-\d+)?(?:번지)?)\b", a)
+    return m.group(1).replace("번지", "") if m else a
+
+
+def kakao_geocode(addr):
+    """(위도, 경도, 사용한 주소) 또는 (None, None, 사유)"""
+    key = secret("KAKAO_REST_KEY")
+    if not key:
+        return None, None, "secrets 에 KAKAO_REST_KEY 가 없습니다."
+    tried = []
+    for q in dict.fromkeys([str(addr).strip(), _clean_addr(addr)]):
+        if not q:
+            continue
+        tried.append(q)
+        try:
+            r = requests.get("https://dapi.kakao.com/v2/local/search/address.json",
+                             headers={"Authorization": f"KakaoAK {key}"},
+                             params={"query": q, "size": 1}, timeout=10)
+            if r.status_code in (401, 403):
+                return None, None, f"카카오 인증 오류({r.status_code}): 키 또는 '카카오맵 사용 설정'을 확인하세요."
+            if r.status_code == 400:
+                return None, None, f"카카오 요청 거부(400): 무료 쿼터 초과일 수 있습니다. {r.text[:120]}"
+            r.raise_for_status()
+            docs = r.json().get("documents", [])
+            if docs:
+                return float(docs[0]["y"]), float(docs[0]["x"]), q
+        except Exception as e:
+            return None, None, f"호출 실패: {e}"
+    return None, None, "주소를 찾지 못함 (" + " / ".join(tried) + ")"
+
+
 # ---- 3-2. 지형 기반 가시선(LOS) 분석 ---------------------------------------
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_elevations(lats, lons):
@@ -335,8 +371,11 @@ def generate_popup_html(r):
         html += f"""<details style="margin-bottom: 5px;"><summary style="cursor: pointer; background: #fff0f6; padding: 6px; font-weight: bold; border-radius: 4px; border: 1px solid #ffdeeb;">📻 FM 라디오 주파수</summary>
             <div style='padding:8px 5px;'>{fm_h}</div></details>"""
     foot = []
-    if str(r.get('좌표확인', '')).strip() == '미확인':
-        foot.append("⚠️ 좌표 미확인(근사 위치)")
+    _c = str(r.get('좌표확인', '')).strip()
+    if _c == '미확인':
+        foot.append("⚠️ 좌표 미확인")
+    elif _c == '주소기반':
+        foot.append("📍 주소 기준 근사 위치(철탑 위치 확인 필요)")
     if str(r.get('출처', '')).strip() not in ('', 'nan'):
         foot.append(f"출처: {r.get('출처')}")
     if str(r.get('확인일', '')).strip() not in ('', 'nan'):
@@ -654,7 +693,7 @@ def render_facility_tab():
     c_s1, c_s2, c_s3 = st.columns([2, 1, 1])
     with c_s1: st.text_input("출처 (방송사 페이지 등)", key="in_src")
     with c_s2: st.text_input("확인일", key="in_chk_date", placeholder="2026-11-30")
-    with c_s3: st.selectbox("좌표", ["미확인", "확인"], key="in_coord_chk")
+    with c_s3: st.selectbox("좌표", ["미확인", "주소기반", "확인"], key="in_coord_chk")
 
     with st.expander("📺 DTV & UHD 채널 입력"):
         c1, c2 = st.columns(2)
@@ -697,6 +736,48 @@ def render_facility_tab():
             (st.success if ok else st.error)(msg)
             if ok:
                 st.rerun()
+
+
+def render_geocode():
+    with st.expander("📍 주소 → 좌표 일괄 변환 (카카오)", expanded=False):
+        if not sd.is_admin:
+            st.info("편집 비밀번호를 입력하면 사용할 수 있습니다.")
+            return
+        if not secret("KAKAO_REST_KEY"):
+            st.warning("secrets 에 KAKAO_REST_KEY 를 넣어야 사용할 수 있습니다.")
+            return
+        df = sd.df
+        no_xy = df[(df['위도'].apply(safe_float) == 0.0) & (df['주소'].str.strip() != "")
+                   & ~df['주소'].str.contains("방면|미확인", na=False)]
+        st.caption("좌표가 비어 있고 주소가 있는 시설만 변환합니다. 결과는 '주소기반'으로 표시되며, "
+                   "필지 중심점이라 실제 철탑과 수백 m 차이 날 수 있습니다.")
+        st.markdown(f"**변환 대상: {len(no_xy)}곳**")
+        if no_xy.empty:
+            return
+        st.dataframe(no_xy[['지역', '이름', '주소']], hide_index=True, use_container_width=True, height=200)
+        if st.button("🚀 좌표 변환 실행", use_container_width=True):
+            found, fails = {}, []
+            bar = st.progress(0.0)
+            for k, (_, r) in enumerate(no_xy.iterrows()):
+                la, lo, info = kakao_geocode(r['주소'])
+                if la is None:
+                    fails.append({'지역': r['지역'], '이름': r['이름'], '주소': r['주소'], '사유': info})
+                    if "인증" in info or "쿼터" in info or "KAKAO" in info:
+                        break
+                else:
+                    found[r['ID']] = (la, lo)
+                bar.progress((k + 1) / len(no_xy))
+            if found:
+                fresh = load_db()                                   # 동료 수정분 보호
+                for rid, (la, lo) in found.items():
+                    m = (fresh['ID'] == rid) & (fresh['위도'].apply(safe_float) == 0.0)
+                    fresh.loc[m, ['위도', '경도', '좌표확인']] = [f"{la:.7f}", f"{lo:.7f}", "주소기반"]
+                ok, msg = save_db(fresh)
+                sd.df = fresh
+                (st.success if ok else st.error)(f"{len(found)}곳 좌표 입력 완료. {msg}")
+            if fails:
+                st.warning(f"{len(fails)}곳 실패 — 주소를 고치거나 조준경으로 직접 입력하세요.")
+                st.dataframe(pd.DataFrame(fails), hide_index=True, use_container_width=True)
 
 
 def render_upload():
@@ -919,6 +1000,7 @@ if map_res and map_res.get("center"):
 # 6. 표 렌더링 및 다운로드
 # -----------------------------------------------------------------------------
 render_upload()
+render_geocode()
 
 st.subheader("📊 전국 방송 시설 데이터 현황")
 if not res_df.empty:
