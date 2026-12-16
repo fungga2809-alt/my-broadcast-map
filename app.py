@@ -701,7 +701,7 @@ def render_upload():
             return
         tmpl = pd.DataFrame([{**{c: "" for c in CL if c != 'ID'}, '지역': '부산', '구분': '중계소', '이름': '예시산',
                               'KBS1': '27', '출처': 'KBS 부산 홈페이지', '확인일': '2026-11-30'}])
-        st.download_button("📄 업로드 양식 다운로드", tmpl.to_csv(index=False, encoding='utf-8-sig'),
+        st.download_button("📄 업로드 양식 다운로드", tmpl.to_csv(index=False).encode('utf-8-sig'),
                            file_name="upload_template.csv")
         st.caption("열 이름이 'KBS1TV', '송/중계소' 등이어도 자동 인식합니다. 같은 지역에서 이름이 같으면 "
                    "'TVR', '중계소', '(송)' 등을 빼고 비교해 한 행으로 합칩니다.")
@@ -945,7 +945,7 @@ if not res_df.empty:
 
     c1, c2 = st.columns(2)
     with c1:
-        st.download_button("📥 CSV 백업 다운로드", data=res_df.to_csv(index=False, encoding='utf-8-sig'),
+        st.download_button("📥 CSV 백업 다운로드", data=res_df.to_csv(index=False).encode('utf-8-sig'),
                            file_name="stations_expanded.csv", use_container_width=True)
     with c2:
         kml = ('<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>'
