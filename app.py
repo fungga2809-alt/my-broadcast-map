@@ -747,9 +747,14 @@ def render_geocode():
             st.warning("secrets 에 KAKAO_REST_KEY 를 넣어야 사용할 수 있습니다.")
             return
         df = sd.df
-        no_xy = df[(df['위도'].apply(safe_float) == 0.0) & (df['주소'].str.strip() != "")
-                   & ~df['주소'].str.contains("방면|미확인", na=False)]
-        st.caption("좌표가 비어 있고 주소가 있는 시설만 변환합니다. 결과는 '주소기반'으로 표시되며, "
+        redo = st.checkbox("좌표가 있어도 '미확인'인 시설은 주소 좌표로 다시 계산 (예전 시트 좌표 교체)", value=False,
+                           help="예전 시트에서 가져온 근사 좌표를 카카오 주소 좌표로 바꿉니다. 직접 조준경으로 찍은 좌표가 '미확인'으로 남아 있다면 체크하지 마세요.")
+        has_addr = (df['주소'].str.strip() != "") & ~df['주소'].str.contains("방면|미확인", na=False)
+        target = (df['위도'].apply(safe_float) == 0.0)
+        if redo:
+            target = target | (df['좌표확인'].astype(str).str.strip().isin(["미확인", ""]))
+        no_xy = df[has_addr & target]
+        st.caption("기본: 좌표가 비어 있고 주소가 있는 시설만 변환합니다. 결과는 '주소기반'으로 표시되며, "
                    "필지 중심점이라 실제 철탑과 수백 m 차이 날 수 있습니다.")
         st.markdown(f"**변환 대상: {len(no_xy)}곳**")
         if no_xy.empty:
@@ -770,7 +775,8 @@ def render_geocode():
             if found:
                 fresh = load_db()                                   # 동료 수정분 보호
                 for rid, (la, lo) in found.items():
-                    m = (fresh['ID'] == rid) & (fresh['위도'].apply(safe_float) == 0.0)
+                    m = (fresh['ID'] == rid) & ((fresh['위도'].apply(safe_float) == 0.0) |
+                                                 (redo & fresh['좌표확인'].astype(str).str.strip().isin(["미확인", ""])))
                     fresh.loc[m, ['위도', '경도', '좌표확인']] = [f"{la:.7f}", f"{lo:.7f}", "주소기반"]
                 ok, msg = save_db(fresh)
                 sd.df = fresh
