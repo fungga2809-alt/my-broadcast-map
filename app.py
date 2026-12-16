@@ -8,6 +8,7 @@ from geopy.distance import geodesic
 import math
 import re
 import uuid
+import json
 import requests
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
@@ -66,6 +67,49 @@ class CrosshairPopupHider(MacroElement):
     """)
 
 
+class MeasureLine(MacroElement):
+    """선택한 시설 ↔ 지도 중앙(조준경/GPS 위치) 거리선. 지도를 움직이면 브라우저에서 바로 갱신."""
+    _template = Template("""
+    {% macro script(this, kwargs) %}
+    (function () {
+        var mp = {{ this._parent.get_name() }};
+        var st = L.latLng({{ this.lat }}, {{ this.lon }});
+        var NAME = {{ this.name_js }};
+        var line = L.polyline([st, mp.getCenter()], {color: '#ff2d2d', weight: 3, dashArray: '8,6', interactive: false}).addTo(mp);
+        var lbl = L.marker(mp.getCenter(), {interactive: false, keyboard: false,
+            icon: L.divIcon({className: '', iconSize: null, iconAnchor: [-16, 58], html: ''})}).addTo(mp);
+        function brg(a, b) {
+            var r = Math.PI / 180, p1 = a.lat * r, p2 = b.lat * r, dl = (b.lng - a.lng) * r;
+            var y = Math.sin(dl) * Math.cos(p2);
+            var x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+            return (Math.atan2(y, x) / r + 360) % 360;
+        }
+        function upd() {
+            var c = mp.getCenter();
+            line.setLatLngs([st, c]);
+            lbl.setLatLng(c);
+            var km = (mp.distance(st, c) / 1000).toFixed(2);
+            var ant = brg(c, st).toFixed(0);
+            var html = "<div style='background:rgba(20,20,20,.82);color:#fff;padding:5px 9px;border-radius:7px;"
+                     + "font:600 13px sans-serif;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.4)'>"
+                     + "📏 " + NAME + " ↔ " + km + " km<br><span style='font-weight:500'>안테나 방향 " + ant + "°</span></div>";
+            var el = lbl.getElement();
+            if (el) { el.innerHTML = html; }
+        }
+        mp.on('move', upd);
+        mp.whenReady(upd);
+        setTimeout(upd, 300);
+    })();
+    {% endmacro %}
+    """)
+
+    def __init__(self, lat, lon, name):
+        super().__init__()
+        self._name = "MeasureLine"
+        self.lat, self.lon = float(lat), float(lon)
+        self.name_js = json.dumps(str(name), ensure_ascii=False)
+
+
 def secret(name, default=""):
     """st.secrets 안전 조회 (secrets.toml 이 없어도 에러 안 남)"""
     try:
@@ -92,7 +136,7 @@ if 'init' not in sd:
         'temp_active': False, 'temp_lat': 0.0, 'temp_lon': 0.0,
         'show_crosshair': True, 'show_los_chart': False, 'show_los_line': True, 'map_jump_q': "",
         'pending_update': None,
-        'is_admin': (secret("ADMIN_PW") == ""),   # 비밀번호 미설정이면 누구나 편집
+        'is_admin': (secret("ADMIN_PW") == ""), 'show_measure': True,   # 비밀번호 미설정이면 누구나 편집
         'load_msg': "", 'api_raw': "", 'api_unmatched': [], 'api_multi': [], 'api_jusocode': "", 'in_src': "", 'in_chk_date': "", 'in_coord_chk': "미확인", 'up_key': 0,
     })
     sd['init'] = True
@@ -891,6 +935,10 @@ with st.sidebar:
         sd.map_key += 1
         st.rerun()
 
+    sd.show_measure = st.toggle("📏 선택 시설 ↔ 조준경 거리선", value=sd.show_measure,
+                                help="표에서 시설을 클릭하면 그 시설과 지도 중앙(조준경) 사이 거리·안테나 방향을 지도에 표시합니다. "
+                                     "지도 왼쪽 위 GPS 버튼을 누르면 내 위치 기준으로 바뀝니다.")
+
     layers = ["일반", "위성", "위성+이름", "특수지형도"]
     sd.map_layer = st.radio("지도 레이어", layers, index=layers.index(sd.map_layer), horizontal=True)
 
@@ -994,11 +1042,18 @@ l_map = {"일반": "m", "위성": "s", "위성+이름": "y"}
 if sd.map_layer == "특수지형도":
     tile_url = 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png'
     attr = 'Map style: &copy; OpenTopoMap'
+    subs = ['a', 'b', 'c']
 else:
-    tile_url = f'https://mt1.google.com/vt/lyrs={l_map[sd.map_layer]}&hl=ko&x={{x}}&y={{y}}&z={{z}}'
+    # mt0~mt3 서버로 나눠 받아 타일 로딩 속도 개선
+    tile_url = f'https://mt{{s}}.google.com/vt/lyrs={l_map[sd.map_layer]}&hl=ko&x={{x}}&y={{y}}&z={{z}}'
     attr = 'Google'
+    subs = ['0', '1', '2', '3']
 
-m = folium.Map(location=sd.base_center, zoom_start=sd.base_zoom, tiles=tile_url, attr=attr)
+m = folium.Map(location=sd.base_center, zoom_start=sd.base_zoom, tiles=None)
+folium.TileLayer(tiles=tile_url, attr=attr, subdomains=subs, max_zoom=20,
+                 keepBuffer=6,               # 화면 밖 타일을 더 많이 미리 보관 → 이동 시 흰 영역 감소
+                 updateWhenZooming=False,    # 줌 애니메이션 중 불필요한 타일 요청 줄임
+                 ).add_to(m)
 plugins.LocateControl(position="topleft", drawCircle=False, showPopup=False,
                       strings={"title": "내 위치로 이동 (GPS)"},
                       locateOptions={"enableHighAccuracy": True, "setView": True, "maxZoom": 16}).add_to(m)
@@ -1017,18 +1072,24 @@ for _, r in res_df.iterrows():
     lat, lon = safe_float(r['위도']), safe_float(r['경도'])
     if lat == 0.0:
         continue
-    if sd.show_los_chart and sd.show_los_line and sd.target_id == r['ID']:
-        if geodesic((lat, lon), sd.crosshair_center).km > 0.1:
-            folium.PolyLine(locations=[[lat, lon], sd.crosshair_center], color='red', weight=2.5, dash_array='5, 5').add_to(m)
     folium.Marker([lat, lon], icon=folium.Icon(color='red' if r['구분'] == '송신소' else 'blue'),
                   popup=folium.Popup(generate_popup_html(r), max_width=400)).add_to(m)
 
 if sd.temp_active:
     folium.Marker([sd.temp_lat, sd.temp_lon], icon=folium.Icon(color='lightgray', icon='info-sign')).add_to(m)
 
-map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}", returned_objects=["center"])
+# 선택 시설 ↔ 조준경 거리선
+_want_line = sd.show_measure or (sd.show_los_chart and sd.show_los_line)
+if _want_line and sd.get('target_id'):
+    _t = sd.df[sd.df['ID'] == sd.target_id]
+    if not _t.empty and safe_float(_t.iloc[0]['위도']) != 0.0:
+        m.add_child(MeasureLine(safe_float(_t.iloc[0]['위도']), safe_float(_t.iloc[0]['경도']), _t.iloc[0]['이름']))
+
+map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}", returned_objects=["center", "zoom"])
 if map_res and map_res.get("center"):
     sd.crosshair_center = [map_res["center"]["lat"], map_res["center"]["lng"]]
+if map_res and map_res.get("zoom"):
+    sd.base_zoom = int(map_res["zoom"])      # 다른 위치로 이동해도 보던 확대 수준 유지
 
 # -----------------------------------------------------------------------------
 # 6. 표 렌더링 및 다운로드
