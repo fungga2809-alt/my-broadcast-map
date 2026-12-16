@@ -1083,6 +1083,7 @@ else:
     subs = ['0', '1', '2', '3']
 
 m = folium.Map(location=sd.base_center, zoom_start=sd.base_zoom, tiles=None)
+m.get_root().header.add_child(folium.Element("<style>.leaflet-container{background:#e9ecef !important;}</style>"))
 folium.TileLayer(tiles=tile_url, attr=attr, subdomains=subs, max_zoom=20,
                  keepBuffer=6,               # 화면 밖 타일을 더 많이 미리 보관 → 이동 시 흰 영역 감소
                  updateWhenZooming=False,    # 줌 애니메이션 중 불필요한 타일 요청 줄임
@@ -1101,15 +1102,17 @@ if sd.show_crosshair:
     m.get_root().html.add_child(folium.Element(crosshair_html))
     m.add_child(CrosshairPopupHider())
 
+# 마커는 별도 그룹으로 넘겨서, 검색·필터로 마커만 바뀔 때 지도(위성사진)는 다시 그리지 않게 함
+fg = folium.FeatureGroup(name="stations")
 for _, r in res_df.iterrows():
     lat, lon = safe_float(r['위도']), safe_float(r['경도'])
     if lat == 0.0:
         continue
     folium.Marker([lat, lon], icon=folium.Icon(color='red' if r['구분'] == '송신소' else 'blue'),
-                  popup=folium.Popup(generate_popup_html(r), max_width=400)).add_to(m)
+                  popup=folium.Popup(generate_popup_html(r), max_width=400)).add_to(fg)
 
 if sd.temp_active:
-    folium.Marker([sd.temp_lat, sd.temp_lon], icon=folium.Icon(color='lightgray', icon='info-sign')).add_to(m)
+    folium.Marker([sd.temp_lat, sd.temp_lon], icon=folium.Icon(color='lightgray', icon='info-sign')).add_to(fg)
 
 # 선택 시설 ↔ 조준경 거리선
 _want_line = sd.show_measure or (sd.show_los_chart and sd.show_los_line)
@@ -1122,8 +1125,10 @@ if _want_line and sd.get('target_id'):
 # 다시 실행돼도 지도가 처음 위치로 튀지 않게 함
 try:
     map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}",
-                        center=sd.view_center, zoom=sd.view_zoom, returned_objects=["center", "zoom"])
-except TypeError:   # 아주 오래된 streamlit-folium
+                        center=sd.view_center, zoom=sd.view_zoom, feature_group_to_add=fg,
+                        returned_objects=["center", "zoom"])
+except TypeError:   # 오래된 streamlit-folium: 마커를 지도에 직접 넣음
+    fg.add_to(m)
     map_res = st_folium(m, use_container_width=True, height=750, key=f"map_{sd.map_key}",
                         returned_objects=["center", "zoom"])
 if map_res and map_res.get("center"):
