@@ -407,6 +407,9 @@ def plan_merge(cur, up, overwrite=False, ignore_region=False):
     pre = lambda reg: "" if ignore_region else str(reg).strip() + "|"
     strict, loose, byname = {}, {}, {}
 
+    def has_q(nm):      # '정관(KNN)'처럼 괄호로 구별한 이름인가 ('(송)' 제외)
+        return "(" in re.sub(r"\(송\)", "", str(nm))
+
     def register(i):
         reg, nm = cur.at[i, '지역'], cur.at[i, '이름']
         strict.setdefault(pre(reg) + norm_name(nm, True), []).append(i)
@@ -429,13 +432,15 @@ def plan_merge(cur, up, overwrite=False, ignore_region=False):
             continue
         else:
             cand = loose.get(lk, [])
+            if has_q(r['이름']):   # 괄호로 구별된 이름은 괄호 표기가 다른 행과 합치지 않음
+                cand = [j for j in cand if not has_q(cur.at[j, '이름'])]
             if len(cand) == 1:
                 i = cand[0]
             elif len(cand) > 1:
                 names = ", ".join(str(cur.at[j, '이름']) for j in cand)
                 held.append({'지역': r['지역'], '이름': r['이름'], '사유': f'비슷한 기존 행이 여러 개: {names}'})
                 continue
-            elif not ignore_region:
+            elif not ignore_region and not has_q(r['이름']):
                 others = byname.get(norm_name(r['이름'], False), [])
                 if others:
                     where = ", ".join(f"{cur.at[j, '지역']} {cur.at[j, '이름']}" for j in others)
