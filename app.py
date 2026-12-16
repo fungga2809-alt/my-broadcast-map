@@ -264,31 +264,54 @@ def _clean_addr(a):
     return m.group(1).replace("번지", "") if m else a
 
 
-def kakao_geocode(addr):
-    """(위도, 경도, 사용한 주소) 또는 (None, None, 사유)"""
+def _kakao_get(path, params):
     key = secret("KAKAO_REST_KEY")
-    if not key:
+    r = requests.get(f"https://dapi.kakao.com/v2/local/search/{path}.json",
+                     headers={"Authorization": f"KakaoAK {key}"}, params=params, timeout=10)
+    if r.status_code in (401, 403):
+        raise PermissionError(f"카카오 인증 오류({r.status_code}): 키 또는 '카카오맵 사용 설정'을 확인하세요.")
+    if r.status_code == 400:
+        raise PermissionError(f"카카오 요청 거부(400): 무료 쿼터 초과일 수 있습니다. {r.text[:120]}")
+    r.raise_for_status()
+    return r.json().get("documents", [])
+
+
+def kakao_geocode(addr, name=""):
+    """
+    1) 주소 검색 (원문 → 설명어 제거)
+    2) 실패하면 키워드 검색: '시설명 중계소/송신소', 주소 끝의 산 이름(예: 미륵산, 망해봉)
+       — 결과의 주소가 같은 시·군·구일 때만 채택
+    반환: (위도, 경도, 설명) / 실패 시 (None, None, 사유)
+    """
+    if not secret("KAKAO_REST_KEY"):
         return None, None, "secrets 에 KAKAO_REST_KEY 가 없습니다."
+    addr = str(addr).strip()
     tried = []
-    for q in dict.fromkeys([str(addr).strip(), _clean_addr(addr)]):
-        if not q:
-            continue
-        tried.append(q)
-        try:
-            r = requests.get("https://dapi.kakao.com/v2/local/search/address.json",
-                             headers={"Authorization": f"KakaoAK {key}"},
-                             params={"query": q, "size": 1}, timeout=10)
-            if r.status_code in (401, 403):
-                return None, None, f"카카오 인증 오류({r.status_code}): 키 또는 '카카오맵 사용 설정'을 확인하세요."
-            if r.status_code == 400:
-                return None, None, f"카카오 요청 거부(400): 무료 쿼터 초과일 수 있습니다. {r.text[:120]}"
-            r.raise_for_status()
-            docs = r.json().get("documents", [])
+    try:
+        for q in dict.fromkeys([addr, _clean_addr(addr)]):
+            if not q:
+                continue
+            tried.append(q)
+            docs = _kakao_get("address", {"query": q, "size": 1})
             if docs:
-                return float(docs[0]["y"]), float(docs[0]["x"]), q
-        except Exception as e:
-            return None, None, f"호출 실패: {e}"
-    return None, None, "주소를 찾지 못함 (" + " / ".join(tried) + ")"
+                return float(docs[0]["y"]), float(docs[0]["x"]), "주소"
+        toks = addr.split()
+        area = next((t for t in toks[1:] if re.search(r"(시|군|구)$", t)), "")
+        nm = re.sub(r"\(.*?\)", "", str(name)).strip()
+        kws = [f"{area} {nm} 중계소", f"{area} {nm} 송신소"] if nm else []
+        tail = [t for t in toks if re.search(r"(산|봉|타워)$", t) and not re.search(r"\d", t)]
+        kws += [f"{area} {t}" for t in tail]
+        for q in dict.fromkeys(k.strip() for k in kws if k.strip()):
+            tried.append(q)
+            for d in _kakao_get("keyword", {"query": q, "size": 5}):
+                if area and area not in (d.get("address_name", "") + d.get("road_address_name", "")):
+                    continue
+                return float(d["y"]), float(d["x"]), f"키워드({d.get('place_name', '')})"
+    except PermissionError as e:
+        return None, None, str(e)
+    except Exception as e:
+        return None, None, f"호출 실패: {e}"
+    return None, None, "찾지 못함: " + " / ".join(tried)
 
 
 # ---- 3-2. 지형 기반 가시선(LOS) 분석 ---------------------------------------
@@ -761,16 +784,18 @@ def render_geocode():
             return
         st.dataframe(no_xy[['지역', '이름', '주소']], hide_index=True, use_container_width=True, height=200)
         if st.button("🚀 좌표 변환 실행", use_container_width=True):
-            found, fails = {}, []
+            found, fails, kw_used = {}, [], []
             bar = st.progress(0.0)
             for k, (_, r) in enumerate(no_xy.iterrows()):
-                la, lo, info = kakao_geocode(r['주소'])
+                la, lo, info = kakao_geocode(r['주소'], r['이름'])
                 if la is None:
                     fails.append({'지역': r['지역'], '이름': r['이름'], '주소': r['주소'], '사유': info})
                     if "인증" in info or "쿼터" in info or "KAKAO" in info:
                         break
                 else:
                     found[r['ID']] = (la, lo)
+                    if info != "주소":
+                        kw_used.append({'이름': r['이름'], '찾은 방법': info})
                 bar.progress((k + 1) / len(no_xy))
             if found:
                 fresh = load_db()                                   # 동료 수정분 보호
@@ -781,6 +806,9 @@ def render_geocode():
                 ok, msg = save_db(fresh)
                 sd.df = fresh
                 (st.success if ok else st.error)(f"{len(found)}곳 좌표 입력 완료. {msg}")
+            if kw_used:
+                st.info(f"{len(kw_used)}곳은 주소 대신 장소 이름으로 찾았습니다. 위치를 특히 확인하세요.")
+                st.dataframe(pd.DataFrame(kw_used), hide_index=True, use_container_width=True)
             if fails:
                 st.warning(f"{len(fails)}곳 실패 — 주소를 고치거나 조준경으로 직접 입력하세요.")
                 st.dataframe(pd.DataFrame(fails), hide_index=True, use_container_width=True)
