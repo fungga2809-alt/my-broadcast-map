@@ -958,16 +958,33 @@ with st.sidebar:
     sd.ch_search = st.text_input("🔎 내 장부 검색", placeholder="저장된 시설명, 주소 등")
 
     st.markdown("**🌍 원하는 위치로 지도 이동**")
-    st.caption("구글 어스 좌표(위도, 경도)를 복사해 넣거나 주소를 입력하세요.")
+    st.caption("등록된 시설명(예: 황령산), 좌표(위도, 경도), 또는 주소를 입력하세요.")
     with st.form("jump_form", clear_on_submit=False):
         c_jmp, c_btn = st.columns([3, 1])
         with c_jmp:
-            jump_q = st.text_input("공간 이동", value=sd.map_jump_q, placeholder="예: 35.1796, 129.0756", label_visibility="collapsed")
+            jump_q = st.text_input("공간 이동", value=sd.map_jump_q, placeholder="시설명 / 좌표 / 주소 (예: 황령산)", label_visibility="collapsed")
         with c_btn:
             jump_submit = st.form_submit_button("이동", use_container_width=True)
         if jump_submit and jump_q:
             la, lo = parse_coord_input(jump_q)
+            hit = None
             if la is None:
+                # 1) 내 장부의 시설명으로 먼저 찾기 (예: '이가리', '황령산', '정관')
+                q = re.sub(r"\s|송신소|중계소|TVR", "", jump_q)
+                d = sd.df[sd.df['위도'].apply(safe_float) != 0.0]
+                if q:
+                    exact = d[d['이름'].str.replace(r"\(.*?\)|\s", "", regex=True) == q]
+                    part = d[d['이름'].str.contains(q, regex=False, na=False)]
+                    cand = exact if not exact.empty else part
+                    if len(cand) == 1:
+                        hit = cand.iloc[0]
+                    elif len(cand) > 1:
+                        st.toast("같은 이름 여러 곳: " + ", ".join(f"{r['지역']} {r['이름']}" for _, r in cand.head(6).iterrows())
+                                 + " — 지역까지 적거나 표에서 클릭하세요.", icon="ℹ️")
+                        hit = "multi"
+                if hit is not None and not isinstance(hit, str):
+                    la, lo = safe_float(hit['위도']), safe_float(hit['경도'])
+            if la is None and hit is None:
                 try:
                     loc = Nominatim(user_agent="b_master", timeout=5).geocode(jump_q)
                     if loc:
@@ -979,10 +996,15 @@ with st.sidebar:
                 sd.view_center = [la, lo]
                 sd.crosshair_center = [la, lo]
                 sd.map_jump_q = jump_q
+                if hit is not None and not isinstance(hit, str):
+                    # 장부 시설로 이동: 그 시설을 선택 상태로(거리선·LOS·수정 기준)
+                    sd.target_id, sd.target_nm = hit['ID'], hit['이름']
+                    sd.in_t_la, sd.in_t_lo = la, lo
+                    sd.pending_update = hit.to_dict()
                 sd.map_key += 1
                 st.rerun()
-            else:
-                st.toast("검색 실패! 좌표를 복사해서 넣어주세요.", icon="❌")
+            elif hit != "multi":
+                st.toast("검색 실패! 장부 시설명·주소·좌표를 확인하세요.", icon="❌")
 
     st.divider()
     tab1, tab2 = st.tabs(["📝 시설 관리", "📡 RF 분석"])
