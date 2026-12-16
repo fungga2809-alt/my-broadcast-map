@@ -141,6 +141,13 @@ if 'init' not in sd:
     })
     sd['init'] = True
 
+# 앱 업데이트로 새로 생긴 설정값: 이미 열려 있던 세션에도 기본값을 채움
+for _k, _v in {'show_measure': True, 'api_multi': [], 'api_jusocode': "", 'api_unmatched': [], 'api_raw': "",
+               'in_src': "", 'in_chk_date': "", 'in_coord_chk': "미확인", 'up_key': 0, 'load_msg': "",
+               'target_id': None, 'is_admin': (secret("ADMIN_PW") == "")}.items():
+    if _k not in sd:
+        sd[_k] = _v
+
 for s in SL:
     if f"ch_{s}" not in sd:
         sd[f"ch_{s}"] = ""
