@@ -684,6 +684,7 @@ def render_facility_tab():
         sd.base_center = [sd.in_t_la, sd.in_t_lo]
         sd.view_center = [sd.in_t_la, sd.in_t_lo]
         sd.view_zoom = 16
+        sd.just_jumped = True
         try:
             loc = Nominatim(user_agent="b_master", timeout=5).reverse(f"{sd.in_t_la}, {sd.in_t_lo}")
             if loc:
@@ -956,7 +957,16 @@ with st.sidebar:
     _opts = ["전체"] + regs
     sd.sel_reg = st.selectbox("🗺️ 지역 필터", _opts,
                               index=_opts.index(sd.sel_reg) if sd.get('sel_reg') in _opts else 0)
-    sd.ch_search = st.text_input("🔎 내 장부 검색", placeholder="저장된 시설명, 주소 등")
+    def _clear_search():
+        sd["ch_search_box"] = ""
+    _c1, _c2 = st.columns([4, 1])
+    with _c1:
+        sd.ch_search = st.text_input("🔎 내 장부 검색", placeholder="저장된 시설명, 주소 등", key="ch_search_box")
+    with _c2:
+        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        st.button("✖", on_click=_clear_search, help="검색 지우고 전체 목록 보기", use_container_width=True)
+    if sd.ch_search:
+        st.caption(f"🔎 '{sd.ch_search}' 로 걸러진 목록입니다. ✖ 를 눌러 전체 보기")
 
     st.markdown("**🌍 원하는 위치로 지도 이동**")
     st.caption("등록된 시설명(예: 황령산), 좌표(위도, 경도), 또는 주소를 입력하세요.")
@@ -996,6 +1006,7 @@ with st.sidebar:
                 sd.base_center = [la, lo]
                 sd.view_center = [la, lo]
                 sd.view_zoom = 16
+                sd.just_jumped = True
                 sd.crosshair_center = [la, lo]
                 sd.map_jump_q = jump_q
                 if hit is not None and not isinstance(hit, str):
@@ -1125,8 +1136,9 @@ if _want_line and sd.get('target_id'):
 
 # center/zoom 은 '일부러 이동할 때'와 '지도 바탕이 새로 만들어질 때'만 바꿔서 넘긴다.
 # (지도가 돌려준 값을 매번 되돌려 넣으면 지도가 스스로 확대·축소를 반복하는 문제가 생김)
-_sig = (sd.map_layer, sd.show_crosshair, sd.get('target_id') if _want_line else None, sd.map_key)
-if sd.get('map_sig') is not None and sd.map_sig != _sig and sd.get('cur_center'):
+_sig = (sd.map_layer, sd.show_crosshair, sd.get('target_id') if _want_line else None)
+_jumped = sd.pop('just_jumped', False) if 'just_jumped' in sd else False
+if not _jumped and sd.get('map_sig') is not None and sd.map_sig != _sig and sd.get('cur_center'):
     sd.view_center = list(sd.cur_center)        # 바탕이 바뀌어도 보던 위치·배율 유지
     sd.view_zoom = int(sd.get('cur_zoom', sd.view_zoom))
 sd.map_sig = _sig
@@ -1160,7 +1172,7 @@ if not res_df.empty:
 
     event = st.dataframe(
         display_df.style.apply(lambda row: [f"background-color: {'#fff0f0' if row['구분']=='송신소' else '#f0f7ff'}; color: {'#cc0000' if row['구분']=='송신소' else '#0066cc'};" for _ in row], axis=1),
-        use_container_width=True, on_select="rerun", selection_mode="single-row", hide_index=True, key="main_table")
+        use_container_width=True, on_select="rerun", selection_mode="single-row", hide_index=True, key=f"main_table_{sd.sel_reg}_{sd.ch_search}")
 
     _rows = event.selection.rows if (event and event.selection) else []
     if not _rows:
@@ -1182,6 +1194,7 @@ if not res_df.empty:
                     sd.base_center = [_la, _lo]
                     sd.view_center = [_la, _lo]
                     sd.view_zoom = 16
+                    sd.just_jumped = True
                     sd.crosshair_center = [_la, _lo]
                     sd.map_key += 1
                 else:
@@ -1200,6 +1213,7 @@ if not res_df.empty:
                 sd.base_center = [_la, _lo]
                 sd.view_center = [_la, _lo]
                 sd.view_zoom = 16
+                sd.just_jumped = True
                 sd.crosshair_center = [_la, _lo]
                 sd.map_key += 1
                 st.rerun()
