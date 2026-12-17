@@ -1162,11 +1162,16 @@ if not res_df.empty:
         display_df.style.apply(lambda row: [f"background-color: {'#fff0f0' if row['구분']=='송신소' else '#f0f7ff'}; color: {'#cc0000' if row['구분']=='송신소' else '#0066cc'};" for _ in row], axis=1),
         use_container_width=True, on_select="rerun", selection_mode="single-row", hide_index=True, key="main_table")
 
-    if event and event.selection and event.selection.rows:
-        idx = event.selection.rows[0]
+    _rows = event.selection.rows if (event and event.selection) else []
+    if not _rows:
+        sd.last_sel = None          # 선택 해제 → 같은 시설을 다시 눌러도 이동하게
+    if _rows:
+        idx = _rows[0]
         if idx < len(res_df):
             sel = res_df.iloc[idx]
-            if sd.get('target_id') != sel['ID']:
+            # 새로 체크했을 때마다 이동 (이미 선택돼 있던 같은 시설을 다시 눌러도 이동)
+            if sd.get('last_sel') != sel['ID']:
+                sd.last_sel = sel['ID']
                 sd.target_id, sd.target_nm = sel['ID'], sel['이름']
                 sd.temp_active = False
                 sd.show_los_chart = False
@@ -1185,6 +1190,18 @@ if not res_df.empty:
                     st.toast(f"'{sel['이름']}'은 좌표가 없습니다. 좌표 변환을 실행하거나, 지도에서 철탑에 조준경을 맞추고 "
                              "'조준경 위치 추출' 후 저장하세요.", icon="📍")
                 sd.pending_update = sel.to_dict()
+                st.rerun()
+
+    if sd.get('target_id'):
+        _t = sd.df[sd.df['ID'] == sd.target_id]
+        if not _t.empty and safe_float(_t.iloc[0]['위도']) != 0.0:
+            if st.button(f"📍 선택한 시설({sd.target_nm})로 지도 다시 이동", use_container_width=True):
+                _la, _lo = safe_float(_t.iloc[0]['위도']), safe_float(_t.iloc[0]['경도'])
+                sd.base_center = [_la, _lo]
+                sd.view_center = [_la, _lo]
+                sd.view_zoom = 16
+                sd.crosshair_center = [_la, _lo]
+                sd.map_key += 1
                 st.rerun()
 
     c1, c2 = st.columns(2)
